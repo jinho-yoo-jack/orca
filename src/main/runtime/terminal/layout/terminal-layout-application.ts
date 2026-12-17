@@ -1,11 +1,55 @@
 import { OrcaRuntimeWithPickMostRecentActor } from './terminal-layout-queue'
-import type { ApplyLayoutResult, PtyLayoutState, PtyLayoutTarget } from '../../orca-runtime-core'
+import type { ApplyLayoutResult, PtyLayoutState, PtyLayoutTarget } from './terminal-layout-state'
+import type { LayoutApplyReply } from '../../../../shared/workspace-layout/workspace-layout-command-types'
+import type { WindowLayoutCommand } from './runtime-layout-apply'
+import { PaneGridRecorder } from './pane-grid-recording'
 
 export abstract class OrcaRuntimeWithApplyLayout extends OrcaRuntimeWithPickMostRecentActor {
   protected abstract suppressResizesForMs(ms: number): void
+  abstract applyLayoutCommand(command: WindowLayoutCommand): Promise<LayoutApplyReply>
+  private paneGrids: PaneGridRecorder | null = null
+
+  /** Layout-owner build: remembers a resized terminal's grid on the pane showing it. */
+  protected notePaneGrid(ptyId: string, cols: number, rows: number): void {
+    this.paneGridRecorder()?.record(ptyId, { cols, rows })
+  }
+
+  /** Layout-owner build: a terminal that never resizes still restarts at the grid it started at. */
+  notePaneStartGrid(ptyId: string, grid: { cols: number; rows: number }, keepSaved: boolean): void {
+    this.paneGridRecorder()?.recordStart(ptyId, grid, keepSaved)
+  }
+
+  /** Runs on terminal exit; an exited id may come back for a new start. */
+  protected override dropLayoutQueue(ptyId: string): void {
+    super.dropLayoutQueue(ptyId)
+    this.paneGrids?.forget(ptyId)
+  }
+
+  private paneGridRecorder(): PaneGridRecorder | null {
+    this.paneGrids ??= new PaneGridRecorder({
+      sessions: () =>
+        (this.store?.getAllWorkspaceSessionPartitionIds?.() ?? []).flatMap((hostId) => {
+          const session = this.store?.getWorkspaceSession?.(hostId)
+          return session ? [session] : []
+        }),
+      apply: (command) => this.applyLayoutCommand(command)
+    })
+    return this.paneGrids
+  }
+
+  /** Layout-owner build: writes each grid still waiting out its burst; null when none waits. */
+  flushPaneGrids(): Promise<void> | null {
+    return this.paneGrids?.flush() ?? null
+  }
   protected abstract notifyTerminalResize(
     ptyId: string,
-    event: { cols: number; rows: number; displayMode: string; reason: string; seq?: number }
+    event: {
+      cols: number
+      rows: number
+      displayMode: string
+      reason: string
+      seq?: number
+    }
   ): void
 
   protected async applyLayout(ptyId: string, target: PtyLayoutTarget): Promise<ApplyLayoutResult> {
@@ -23,14 +67,12 @@ export abstract class OrcaRuntimeWithApplyLayout extends OrcaRuntimeWithPickMost
     const dimsChanged = currentSize?.cols !== target.cols || currentSize?.rows !== target.rows
     const modeChanged = (prev?.kind ?? 'desktop') !== target.kind
 
-    // Snapshot for rollback.
     const prevFitOverride = this.terminalFitOverrides.get(ptyId) ?? null
 
     // Tentative writes — the resize is the point of no return.
     this.layouts.set(ptyId, next)
     if (target.kind === 'phone') {
-      // Why: pull baseline cols+rows atomically from the same subscriber so
-      // they can't desync.
+      // Take cols and rows from one subscriber baseline atomically.
       const baseline = (() => {
         const inner = this.mobileSubscribers.get(ptyId)
         if (!inner) {
@@ -76,36 +118,33 @@ export abstract class OrcaRuntimeWithApplyLayout extends OrcaRuntimeWithPickMost
         return { ok: false, reason: 'resize-failed' }
       }
       this.resizeHeadlessTerminal(ptyId, target.cols, target.rows)
+      this.notePaneGrid(ptyId, target.cols, target.rows)
     }
 
-    // Why: remote desktop ownership is a fit hold for the host and passive
-    // peer viewers. Emit every remote layout so owner changes at equal geometry
-    // still park/release the correct clients without relying on resize deltas.
-    // Defense-in-depth (#7588): also emit when the override's presence
-    // changed even without a kind flip. applyLayout is the sole writer and
-    // keeps override presence in lockstep with layout kind, so overrideChanged
-    // ≡ modeChanged in every reachable state today; the extra clause fires
-    // only if that invariant is ever violated, repairing the renderer instead
-    // of stranding the held modal.
+    // Publish remote-desktop ownership even at equal geometry; also notify on override changes to repair inconsistent held banners (#7588).
     const overrideChanged = (prevFitOverride != null) !== (target.kind === 'phone')
     if (target.kind === 'remote-desktop' || modeChanged || overrideChanged) {
-      // Why: phone→desktop arms the renderer-cascade suppress window
-      // before the collateral safeFit IPCs arrive. See "Renderer cascade
-      // suppression".
+      // Arm cascade suppression before desktop-fit notifications can provoke collateral renderer resizes.
+      // Only the window hears of, and remeasures on, a fit of a terminal it shows.
+      const windowShows = this.isOwnerPtyId(ptyId)
       if (target.kind === 'desktop') {
         this.lastRendererSizes.delete(ptyId)
-        this.suppressResizesForMs(500)
+        if (windowShows) {
+          this.suppressResizesForMs(500)
+        }
       }
-      this.notifier?.terminalFitOverrideChanged(
-        ptyId,
-        target.kind === 'phone'
-          ? 'mobile-fit'
-          : target.kind === 'remote-desktop'
-            ? 'remote-desktop-fit'
-            : 'desktop-fit',
-        target.cols,
-        target.rows
-      )
+      if (windowShows) {
+        this.notifier?.terminalFitOverrideChanged(
+          ptyId,
+          target.kind === 'phone'
+            ? 'mobile-fit'
+            : target.kind === 'remote-desktop'
+              ? 'remote-desktop-fit'
+              : 'desktop-fit',
+          target.cols,
+          target.rows
+        )
+      }
       this.notifyFitOverrideListeners(
         ptyId,
         target.kind === 'phone'
@@ -131,18 +170,55 @@ export abstract class OrcaRuntimeWithApplyLayout extends OrcaRuntimeWithPickMost
     return { ok: true, state: next }
   }
 
-  // ─── Server-Authoritative Mobile Display Mode ─────────────────────
-
   setMobileDisplayMode(ptyId: string, mode: 'auto' | 'desktop'): void {
-    if (mode === 'auto') {
+    if (mode === this.getDefaultMobileDisplayMode(ptyId)) {
       this.mobileDisplayModes.delete(ptyId)
     } else {
       this.mobileDisplayModes.set(ptyId, mode)
     }
   }
 
+  protected holdMobileDisplayModeForDesktopRestore(ptyId: string): void {
+    if (this.getDefaultMobileDisplayMode(ptyId) === 'desktop') {
+      this.mobileDisplayModes.delete(ptyId)
+    } else if (this.mobileDisplayModes.get(ptyId) !== 'desktop') {
+      this.mobileDisplayModes.set(ptyId, 'desktop-restore-hold')
+    }
+  }
+
+  protected clearDesktopRestoreHoldForExplicitMobileOpen(ptyId: string): void {
+    if (this.mobileDisplayModes.get(ptyId) === 'desktop-restore-hold') {
+      this.mobileDisplayModes.delete(ptyId)
+    }
+  }
+
   getMobileDisplayMode(ptyId: string): 'auto' | 'desktop' {
-    return this.mobileDisplayModes.get(ptyId) ?? 'auto'
+    const stored = this.mobileDisplayModes.get(ptyId)
+    return stored === 'desktop-restore-hold'
+      ? 'desktop'
+      : (stored ?? this.getDefaultMobileDisplayMode(ptyId))
+  }
+
+  // Why: a headless runtime (orca serve, orcad) serves several clients at once, so a phone that
+  // only views a terminal must not shrink it for all of them. Phone input or an explicit
+  // phone-mode request still claims the size. servesHeadlessGraph is fixed for the process, so
+  // a desktop host keeps fitting phones on open and no PTY's mode flips mid-session. A PTY the window
+  // does not show (a teammate's own) is served as a headless host serves it; its holder never changes.
+  protected getDefaultMobileDisplayMode(ptyId: string): 'auto' | 'desktop' {
+    return this.servesHeadlessGraph || this.isTeammatePtyId(ptyId) ? 'desktop' : 'auto'
+  }
+
+  // A phone opening a terminal no phone is on (or holding at phone size) starts passive again.
+  // Phones still present or in their leave grace keep the earlier claim, as before.
+  protected resetMobileDisplayModeForFreshViewer(ptyId: string): void {
+    if (
+      this.getDefaultMobileDisplayMode(ptyId) === 'desktop' &&
+      !this.mobileSubscribers.get(ptyId)?.size &&
+      !this.pendingSoftLeavers.has(ptyId) &&
+      !this.terminalFitOverrides.has(ptyId)
+    ) {
+      this.mobileDisplayModes.delete(ptyId)
+    }
   }
 
   isMobileSubscriberActive(ptyId: string): boolean {
@@ -150,12 +226,7 @@ export abstract class OrcaRuntimeWithApplyLayout extends OrcaRuntimeWithPickMost
     return inner !== undefined && inner.size > 0
   }
 
-  // Why: late-bind viewport on an existing subscriber record. Subscribers
-  // that registered before the mobile side measured (e.g. terminal first
-  // mounted while the WebView was still loading) have null viewport, and
-  // applyMobileDisplayMode's auto branch needs a viewport to phone-fit.
-  // The setDisplayMode RPC carries the latest viewport so we can patch it
-  // here just before applyMobileDisplayMode runs.
+  // Late-bind a measured viewport before applying mode; initial WebView subscriptions can arrive unmeasured.
   updateMobileSubscriberViewport(
     ptyId: string,
     clientId: string,

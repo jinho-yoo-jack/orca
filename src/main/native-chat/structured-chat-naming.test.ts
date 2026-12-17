@@ -1,302 +1,285 @@
-import { describe, expect, it, vi } from 'vitest'
-import type { AgentSessionRecord } from '../../shared/agent-session-record'
-import { agentSessionRecordFixture } from '../../shared/agent-session-record.test-fixture'
-import type { AgentSessionStatusSummary } from '../../shared/agent-session-wire'
-import { STRUCTURED_CHAT_NAME_PROMPT_LIMIT } from '../../shared/structured-agent-session-first-prompt'
-import { setAgentSessionRecordConversationName } from '../runtime/agent-session-record-conversation-name'
+import { describe, expect, it } from 'vitest'
+import { createStructuredChatNamingHandler } from './structured-chat-naming'
+import { conversationNameSeed } from '../../shared/source-control/ai/generation/conversation-name-generation'
+import { createStructuredAgentSessionLogger } from './agent-session-wire/host/structured-agent-session-logger'
+import { agentSessionRecordFixture } from './testing/agent-session-record-test-fixture'
 import {
-  createStructuredChatNamingHandler,
-  type StructuredChatNamingDeps
-} from './structured-chat-naming'
+  buildAgentSessionContinuationPrompt,
+  type AgentSessionContinuationSource
+} from '../../shared/agent-session/conversation-context/agent-session-continuation'
+import { prepareAiVaultSessionContinuation } from '../../shared/ai-vault/resume/ai-vault-session-continuation'
+import { firstStructuredAgentSessionPrompt } from '../../shared/agent-session/requests/structured-agent-session-first-prompt'
+import type {
+  StructuredChatNameGeneration,
+  StructuredChatNamingDeps
+} from './conversation-naming/structured-chat-naming-types'
 
-function deferred<T>() {
-  let resolve: (value: T) => void = () => {
-    throw new Error('Deferred not initialized')
-  }
-  const promise = new Promise<T>((complete) => {
-    resolve = complete
-  })
-  return { promise, resolve }
+const SESSION = 'session-1'
+
+function handOff(source: Partial<AgentSessionContinuationSource>, withNextMessage = false): string {
+  return buildAgentSessionContinuationPrompt(
+    {
+      sourceAgent: 'claude',
+      sourceKind: 'chat',
+      capturedText: 'user: fix the login redirect\nassistant: patched auth.ts',
+      sourceWorkingDirectory: '/repo',
+      ...source
+    },
+    'focused',
+    withNextMessage
+  )!
 }
 
-async function settle() {
-  for (let index = 0; index < 12; index += 1) {
-    await Promise.resolve()
-  }
-}
-
-function rig(provider: 'claude' | 'codex') {
-  let record: AgentSessionRecord | null = { ...agentSessionRecordFixture(), provider }
-  const getRecord = vi.fn(() => record)
-  const setConversationName = vi.fn(
-    async (_id: string, name: string | null, expected: string | null) => {
-      if (!record) {
-        throw new Error('Missing record')
-      }
-      if ((record.conversationName ?? null) !== expected) {
-        return null
-      }
-      record = setAgentSessionRecordConversationName(record, name, Date.now())
-      return record
+/** Automatic naming of a chat's first message over a store that answers the CAS as the real one does. */
+async function autoName(
+  submitted: string,
+  generation: StructuredChatNameGeneration = null,
+  regenerate = false,
+  settings: ReturnType<StructuredChatNamingDeps['getSettings']> = {}
+) {
+  // The journal reader clamps the prompt it hands to naming.
+  const firstPrompt = firstStructuredAgentSessionPrompt([
+    {
+      itemId: 'u1',
+      revision: 1,
+      sequence: 1,
+      observedAt: 1,
+      body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: submitted }] }
     }
-  )
-  const deps: StructuredChatNamingDeps = {
-    getStore: () => ({ getRecord, compareAndSetConversationName: setConversationName }),
-    getSettings: () => ({}),
-    now: () => 100,
-    workerTaskTitle: vi.fn(() => null),
-    readFirstPrompt: vi.fn(async () => 'Please repair the login flow'),
-    generate: vi.fn(async () => 'auth/login'),
-    onNamed: vi.fn(),
-    logger: { warn: vi.fn(), error: vi.fn() }
-  }
-  const summary: AgentSessionStatusSummary = {
-    sessionId: record.sessionId,
-    workspaceId: record.location.workspaceId,
-    agent: provider,
-    status: 'working',
-    latestPrompt: 'login preview',
-    updatedAt: 100
-  }
-  return {
-    deps,
-    summary,
-    getRecord,
-    setConversationName,
-    handle: createStructuredChatNamingHandler(deps),
-    read: () => record,
-    replace: (next: AgentSessionRecord | null) => {
-      record = next
-    }
-  }
-}
-
-describe.each(['claude', 'codex'] as const)('structured %s chat naming', (provider) => {
-  it('writes only the generated name without awaiting generation', async () => {
-    const state = rig(provider)
-    const generation = deferred<string | null>()
-    state.deps.generate = vi.fn(() => generation.promise)
-    expect(state.handle(state.summary, { replay: false })).toBeUndefined()
-    await settle()
-    expect(state.read()?.conversationName).toBeUndefined()
-    expect(state.setConversationName).not.toHaveBeenCalled()
-    expect(state.deps.onNamed).not.toHaveBeenCalled()
-    expect(state.deps.readFirstPrompt).toHaveBeenCalledWith(state.summary.sessionId, 100)
-    generation.resolve('auth/login')
-    await settle()
-    expect(state.read()?.conversationName).toBe('auth/login')
-    expect(state.deps.onNamed).toHaveBeenCalledTimes(1)
-  })
-
-  it.each([null, 'idle', 'attention'] as const)('does no work for status %s', async (status) => {
-    const state = rig(provider)
-    state.handle({ ...state.summary, status }, { replay: false })
-    await settle()
-    expect(state.getRecord).not.toHaveBeenCalled()
-    expect(state.deps.generate).not.toHaveBeenCalled()
-  })
-
-  it('does no work on replay', async () => {
-    const state = rig(provider)
-    state.handle(state.summary, { replay: true })
-    await settle()
-    expect(state.getRecord).not.toHaveBeenCalled()
-    expect(state.deps.generate).not.toHaveBeenCalled()
-  })
-
-  it.each(['missing', 'named'] as const)('skips a %s record', async (kind) => {
-    const state = rig(provider)
-    const record = state.read()
-    if (!record) {
-      throw new Error('Missing fixture')
-    }
-    state.replace(kind === 'missing' ? null : { ...record, conversationName: 'Existing name' })
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.deps.readFirstPrompt).not.toHaveBeenCalled()
-    expect(state.deps.generate).not.toHaveBeenCalled()
-  })
-
-  it('names an orchestration worker after its task without generating', async () => {
-    const state = rig(provider)
-    state.deps.workerTaskTitle = () => ({ title: 'PR27814 final readiness review' })
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.read()?.conversationName).toBe('PR27814 final readiness review')
-    expect(state.deps.onNamed).toHaveBeenCalledTimes(1)
-    expect(state.deps.readFirstPrompt).not.toHaveBeenCalled()
-    expect(state.deps.generate).not.toHaveBeenCalled()
-  })
-
-  it('leaves a worker unnamed when naming is off', async () => {
-    const state = rig(provider)
-    state.deps.workerTaskTitle = () => ({ title: 'PR27814 final readiness review' })
-    state.deps.getSettings = () => ({ nativeChatAutoName: false })
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.read()?.conversationName).toBeUndefined()
-  })
-
-  it('does not generate from a worker preamble when its task has no usable title', async () => {
-    const state = rig(provider)
-    state.deps.workerTaskTitle = () => ({ title: '' })
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.read()?.conversationName).toBeUndefined()
-    expect(state.deps.readFirstPrompt).not.toHaveBeenCalled()
-    expect(state.deps.generate).not.toHaveBeenCalled()
-  })
-
-  it('stays unnamed when disabled, including after enabling', async () => {
-    const state = rig(provider)
-    state.deps.getSettings = () => ({ nativeChatAutoName: false })
-    state.handle(state.summary, { replay: false })
-    await settle()
-    state.deps.getSettings = () => ({ nativeChatAutoName: true })
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.setConversationName).not.toHaveBeenCalled()
-    expect(state.read()?.conversationName).toBeUndefined()
-    expect(state.deps.generate).not.toHaveBeenCalled()
-  })
-
-  it.each(['rejected', 'declined', 'empty'] as const)(
-    'leaves %s generation unnamed without retrying',
-    async (outcome) => {
-      const state = rig(provider)
-      state.deps.generate = vi.fn(async () => {
-        if (outcome === 'rejected') {
-          throw new Error('Agent failed')
+  ])
+  let record = agentSessionRecordFixture({ sessionId: SESSION })
+  const generatedFrom: string[] = []
+  const naming = createStructuredChatNamingHandler({
+    getStore: () => ({
+      getRecord: (id) => (id === SESSION ? record : null),
+      compareAndSetConversationName: async (id, name, expected) => {
+        if (id !== SESSION || (record.conversationName ?? null) !== expected) {
+          return null
         }
-        return outcome === 'empty' ? '' : null
-      })
-      state.handle(state.summary, { replay: false })
-      await settle()
-      state.handle({ ...state.summary, status: 'idle' }, { replay: false })
-      state.handle({ ...state.summary, latestPrompt: 'Second request' }, { replay: false })
-      await settle()
-      expect(state.read()?.conversationName).toBeUndefined()
-      expect(state.deps.generate).toHaveBeenCalledTimes(1)
-      expect(state.setConversationName).not.toHaveBeenCalled()
-    }
+        record = { ...record, conversationName: name ?? undefined }
+        return record
+      },
+      setUserConversationName: async () => {
+        throw new Error('not renamed by the user here')
+      }
+    }),
+    getSettings: () => settings,
+    readFirstPrompt: async () => firstPrompt,
+    readJournalFirstPrompt: async () => firstPrompt,
+    workerTaskTitle: () => null,
+    generate: async (_record, prompt) => {
+      generatedFrom.push(prompt)
+      return generation
+    },
+    onNamed: () => {},
+    logger: createStructuredAgentSessionLogger(),
+    wait: async () => {}
+  })
+  naming(
+    {
+      sessionId: SESSION,
+      workspaceId: 'workspace-1',
+      agent: 'claude',
+      status: 'working',
+      latestPrompt: submitted,
+      updatedAt: 1
+    },
+    { replay: false, firstInputSubmissionKey: 'submission-1' }
   )
+  // Every dependency settles in microtasks, so one macrotask turn finishes the run.
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  if (regenerate) {
+    naming.regenerate(SESSION)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  return { name: record.conversationName, generatedFrom }
+}
 
-  it('protects a name changed while generation runs', async () => {
-    const state = rig(provider)
-    const generation = deferred<string | null>()
-    state.deps.generate = vi.fn(() => generation.promise)
-    state.handle(state.summary, { replay: false })
-    await settle()
-    const current = state.read()
-    if (!current) {
-      throw new Error('Missing fixture')
+function historyHandOff(title: string): string {
+  return buildAgentSessionContinuationPrompt(
+    prepareAiVaultSessionContinuation({
+      session: {
+        agent: 'claude',
+        title,
+        cwd: '/repo',
+        filePath: '/home/u/.claude/projects/repo/s.jsonl',
+        lastUserPrompt: 'fix the login redirect',
+        previewMessages: [{ role: 'user', text: 'fix the login redirect' }]
+      },
+      targetWorktreeId: 'w',
+      targetWorkspacePath: '/repo'
+    }).source,
+    'focused'
+  )!
+}
+
+describe('automatic naming of a hand-off chat', () => {
+  it("seeds every hand-off prompt with its source's title and only regenerates a generated name on request", async () => {
+    const title = 'Session: `code` 日本語 🚀'
+    const prompts = [
+      handOff({ sourceTitle: `  ${title}  ` }),
+      handOff({ sourceTitle: title }, true),
+      handOff({ sourceTitle: title, capturedText: 'x'.repeat(20_000) }),
+      handOff({ sourceTitle: title }).replaceAll('\n', '\r\n'),
+      historyHandOff(title)
+    ]
+    for (const prompt of prompts) {
+      expect((await autoName(prompt)).name).toBe(title)
+      expect(await autoName(prompt, { name: 'Generated' })).toMatchObject({
+        name: title,
+        generatedFrom: []
+      })
+      expect((await autoName(prompt, { name: 'Generated' }, true)).name).toBe('Generated')
     }
-    state.replace({ ...current, conversationName: 'User name' })
-    generation.resolve('Late agent name')
-    await settle()
-    expect(state.read()?.conversationName).toBe('User name')
-    expect(state.deps.onNamed).not.toHaveBeenCalled()
   })
 
-  it('protects a name changed while the first prompt is read', async () => {
-    const state = rig(provider)
-    const prompt = deferred<string>()
-    state.deps.readFirstPrompt = () => prompt.promise
-    state.handle(state.summary, { replay: false })
-    const current = state.read()
-    if (!current) {
-      throw new Error('Missing fixture')
+  it('seeds a hand-off without a usable title as before and names it from the clamped prompt', async () => {
+    const prompts = [
+      handOff({ sourceTitle: null, capturedText: 'x'.repeat(20_000) }),
+      handOff({}, true),
+      handOff({ sourceTitle: 'Claude Chat' }),
+      handOff({ sourceTitle: null, capturedText: 'Session: injected' })
+    ]
+    for (const prompt of prompts) {
+      expect((await autoName(prompt)).name).toBe(conversationNameSeed(prompt.slice(0, 4000)))
+      const generated = await autoName(prompt, { name: 'Generated' }, true)
+      expect(generated).toMatchObject({ name: 'Generated', generatedFrom: [prompt.slice(0, 4000)] })
     }
-    state.replace({ ...current, conversationName: 'User name' })
-    prompt.resolve('Please repair the login flow')
-    await settle()
-    expect(state.read()?.conversationName).toBe('User name')
-    expect(state.deps.generate).not.toHaveBeenCalled()
   })
 
-  it('coalesces concurrent edges before the first journal read completes', async () => {
-    const state = rig(provider)
-    const prompt = deferred<string>()
-    state.deps.readFirstPrompt = vi.fn(() => prompt.promise)
-    state.handle(state.summary, { replay: false })
-    state.handle(state.summary, { replay: false })
-    expect(state.deps.readFirstPrompt).toHaveBeenCalledTimes(1)
-    prompt.resolve('Repair the login flow')
-    await settle()
-    expect(state.deps.generate).toHaveBeenCalledTimes(1)
+  it('seeds any other first message from its own words', async () => {
+    expect((await autoName('Plan the release')).name).toBe('Plan the release')
+    const lookalike = handOff({ sourceTitle: 'Not a hand-off' }).replace('\n', '\nextra\n')
+    expect((await autoName(lookalike)).name).toMatch(/^Continue work from the prior/)
   })
 
-  it.each(['', '?!'] as const)('keeps an unusable first prompt %j unnamed', async (prompt) => {
-    const state = rig(provider)
-    state.deps.readFirstPrompt = async () => prompt
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.setConversationName).not.toHaveBeenCalled()
-    expect(state.deps.generate).not.toHaveBeenCalled()
-  })
-
-  it('generates from a URL-only first message', async () => {
-    const state = rig(provider)
-    const prompt = 'https://example.test/issues/123'
-    const generation = deferred<string | null>()
-    state.deps.readFirstPrompt = async () => prompt
-    state.deps.generate = vi.fn(() => generation.promise)
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.read()?.conversationName).toBeUndefined()
-    expect(state.deps.generate).toHaveBeenCalledWith(expect.anything(), prompt)
-    generation.resolve('auth/login')
-    await settle()
-    expect(state.read()?.conversationName).toBe('auth/login')
-  })
-
-  it('leaves an unreadable journal unnamed and does not retry', async () => {
-    const state = rig(provider)
-    state.deps.readFirstPrompt = vi.fn(async () => {
-      throw new Error('Unavailable')
+  it('keeps the seed when regeneration overtakes automatic preparation', async () => {
+    const submitted = 'Plan the release'
+    const firstPrompt = firstStructuredAgentSessionPrompt([
+      {
+        itemId: 'u1',
+        revision: 1,
+        sequence: 1,
+        observedAt: 1,
+        body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: submitted }] }
+      }
+    ])
+    let record = agentSessionRecordFixture({ sessionId: SESSION })
+    let beginRead: (() => void) | undefined
+    let finishRead: ((prompt: typeof firstPrompt) => void) | undefined
+    const reading = new Promise<void>((resolve) => (beginRead = resolve))
+    const prompt = new Promise<typeof firstPrompt>((resolve) => (finishRead = resolve))
+    const generatedFrom: string[] = []
+    const naming = createStructuredChatNamingHandler({
+      getStore: () => ({
+        getRecord: (id) => (id === SESSION ? record : null),
+        compareAndSetConversationName: async (id, name, expected) => {
+          if (id !== SESSION || (record.conversationName ?? null) !== expected) {
+            return null
+          }
+          record = { ...record, conversationName: name ?? undefined }
+          return record
+        },
+        setUserConversationName: async () => {
+          throw new Error('not renamed by the user here')
+        }
+      }),
+      getSettings: () => ({}),
+      readFirstPrompt: async () => {
+        beginRead?.()
+        return prompt
+      },
+      readJournalFirstPrompt: async () => firstPrompt,
+      workerTaskTitle: () => null,
+      generate: async (_record, text) => {
+        generatedFrom.push(text)
+        return null
+      },
+      onNamed: () => {},
+      logger: createStructuredAgentSessionLogger(),
+      wait: async () => {}
     })
-    state.handle(state.summary, { replay: false })
-    await settle()
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.deps.readFirstPrompt).toHaveBeenCalledTimes(1)
-    expect(state.deps.generate).not.toHaveBeenCalled()
-    expect(state.read()?.conversationName).toBeUndefined()
-    expect(state.deps.logger.warn).toHaveBeenCalled()
+    naming(
+      {
+        sessionId: SESSION,
+        workspaceId: 'workspace-1',
+        agent: 'claude',
+        status: 'working',
+        latestPrompt: submitted,
+        updatedAt: 1
+      },
+      { replay: false, firstInputSubmissionKey: 'submission-1' }
+    )
+    await reading
+    naming.regenerate(SESSION)
+    finishRead?.(firstPrompt)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(record.conversationName).toBe(submitted)
+    expect(generatedFrom).toEqual([submitted])
   })
 
-  it('clips the first prompt without splitting a Unicode character', async () => {
-    const state = rig(provider)
-    const prefix = 'A'.repeat(STRUCTURED_CHAT_NAME_PROMPT_LIMIT - 1)
-    state.deps.readFirstPrompt = async () => `${prefix}𠮷`
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.deps.generate).toHaveBeenCalledWith(expect.anything(), prefix)
+  it('seeds a hand-off whose source chat was itself named with the opening seed', async () => {
+    // Chaining hand-offs: the source chat's stored title is the seed, not a real name. A next-message
+    // hand-off opens differently, so inheriting that title would leak the earlier boilerplate.
+    const seed = conversationNameSeed(
+      'Continue work from the prior Orca session using the context below.'
+    )!
+    const prompt = handOff({ sourceTitle: seed }, true)
+    expect((await autoName(prompt)).name).toBe(conversationNameSeed(prompt.slice(0, 4000)))
+    expect((await autoName(prompt)).name).not.toBe(seed)
   })
 
-  it('keeps the saved name when snapshot refresh fails', async () => {
-    const state = rig(provider)
-    state.deps.onNamed = () => {
-      throw new Error('Publish failed')
-    }
-    state.handle(state.summary, { replay: false })
-    await settle()
-    expect(state.read()?.conversationName).toBe('auth/login')
-    expect(state.deps.logger.warn).toHaveBeenCalled()
+  it('keeps automatic generation for a configured conversation-name recipe', async () => {
+    expect(
+      await autoName('Plan the release', { name: 'Generated' }, false, {
+        sourceControlAi: {
+          enabled: true,
+          actions: { conversationName: { commandInputTemplate: 'Name: {firstPrompt}' } },
+          agentId: 'claude',
+          selectedModelByAgent: {},
+          selectedThinkingByModel: {},
+          customAgentCommand: '',
+          instructionsByOperation: {}
+        }
+      })
+    ).toMatchObject({ name: 'Generated', generatedFrom: ['Plan the release'] })
   })
 
-  it('contains synchronous dependency and reporting failures off the send path', async () => {
-    const state = rig(provider)
-    state.deps.getStore = () => {
-      throw new Error('Store failed')
+  it('keeps the default recipe default when its agent or arguments are reset', async () => {
+    for (const recipe of [{ agentId: null }, { agentArgs: '' }]) {
+      expect(
+        await autoName('Plan the release', { name: 'Generated' }, false, {
+          sourceControlAi: {
+            enabled: true,
+            actions: { conversationName: recipe },
+            agentId: null,
+            selectedModelByAgent: {},
+            selectedThinkingByModel: {},
+            customAgentCommand: '',
+            instructionsByOperation: {}
+          }
+        })
+      ).toMatchObject({ name: 'Plan the release', generatedFrom: [] })
     }
-    state.deps.logger.warn = () => {
-      throw new Error('Logger failed')
-    }
-    const print = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    expect(() => state.handle(state.summary, { replay: false })).not.toThrow()
-    await settle()
-    expect(state.deps.generate).not.toHaveBeenCalled()
-    print.mockRestore()
+  })
+
+  it('keeps automatic generation for a model-only naming recipe', async () => {
+    expect(
+      await autoName('Plan the release', { name: 'Generated' }, false, {
+        sourceControlAi: {
+          enabled: true,
+          agentId: null,
+          selectedModelByAgent: {},
+          selectedThinkingByModel: {},
+          modelOverridesByOperation: {
+            conversationName: { selectedModelByAgent: { claude: 'haiku' } }
+          },
+          customAgentCommand: '',
+          instructionsByOperation: {}
+        }
+      })
+    ).toMatchObject({ name: 'Generated', generatedFrom: ['Plan the release'] })
   })
 })

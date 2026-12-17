@@ -1,19 +1,20 @@
-import type { RuntimeRemoteFetchController } from '../../runtime-remote-fetch-controller'
+import type { RuntimeRemoteFetchController } from '../../repositories/runtime-remote-fetch-controller'
 import type { TerminalSplitOptions } from '../../terminal/launch/terminal-split-surface'
-import type { RuntimeTerminalSplit } from '../../../../shared/runtime-terminal-contracts'
-import { OrcaRuntimeWithActivateManagedWorktree } from '../workspace-activation'
-import type { WorktreeTerminalProvisioningHost } from '../../runtime-worktree-terminal-provisioning'
-import type { WorktreeStartupReadinessHost } from '../../runtime-worktree-startup-readiness'
-import { prefetchWorktreeCreateBase } from '../../../worktree-create-base-prefetch'
-import { prepareWorktreeCreateForRepo } from '../../../worktree-create-preparation'
-import { getWorktreeCreatePrefetchGitOptions } from '../../../project-runtime-git-options'
+import type { RuntimeTerminalSplit } from '../../../../shared/terminal/runtime/runtime-terminal-contracts'
+import { OrcaRuntimeWithActivateManagedWorktree } from './workspace-activation'
+import type { WorktreeTerminalProvisioningHost } from './runtime-worktree-terminal-provisioning'
+import type { WorktreeStartupReadinessHost } from './runtime-worktree-startup-readiness'
 import type { Worktree } from '../../../../shared/worktree/types'
+import type { LayoutApplyReply } from '../../../../shared/workspace-layout/workspace-layout-command-types'
+import type { WindowLayoutCommand } from '../../terminal/layout/runtime-layout-apply'
 import {
   navigationTargetsHost,
   type RuntimeNavigationTarget
-} from '../../../../shared/runtime-navigation'
+} from '../../../../shared/remote-runtime/session-graph/runtime-navigation'
 
 export abstract class OrcaRuntimeWithGetWorktreeTerminalProvisioningHost extends OrcaRuntimeWithActivateManagedWorktree {
+  abstract applyLayoutCommand(command: WindowLayoutCommand): Promise<LayoutApplyReply>
+
   abstract splitTerminal(
     handle: string,
     opts?: TerminalSplitOptions,
@@ -35,24 +36,44 @@ export abstract class OrcaRuntimeWithGetWorktreeTerminalProvisioningHost extends
   protected shouldProvisionWorktreeInBackground(navigation?: RuntimeNavigationTarget): boolean {
     return (
       navigationTargetsHost(navigation ?? 'host') &&
-      (!this.notifier || this.graphStatus !== 'ready' || !this.getAvailableAuthoritativeWindow())
+      (!this.notifier || this.graphStatus !== 'ready' || !this.hasAuthoritativeWindow())
     )
   }
 
   protected getWorktreeTerminalProvisioningHost(
     createdWorktree?: Worktree
   ): WorktreeTerminalProvisioningHost {
+    // Main writes a default tab's look itself, window or none.
+
+    return this.getLayoutOwnerTerminalProvisioningHost(createdWorktree)
+  }
+
+  private getLayoutOwnerTerminalProvisioningHost(
+    createdWorktree?: Worktree
+  ): WorktreeTerminalProvisioningHost {
+    const applied = (reply: LayoutApplyReply): boolean => {
+      if (!reply.ok) {
+        console.warn('[worktree-create] main refused a default tab write:', reply.code)
+      }
+      return reply.ok
+    }
     return {
       canSpawn: () => Boolean(this.ptyController?.spawn),
       createTerminal: (selector, options) =>
         this.createTerminal(selector, options, createdWorktree),
       setTabTitle: async (handle, title) => {
         const { worktreeId, tabId } = this.getProvisionedTerminalTab(handle)
-        // Why not renameTerminal: it writes the pane's title, stamped to outrank every later
-        // agent title, which would hide the agent's own titles and status for the pane's life.
-        this.notifier?.renameTerminal(tabId, title, { recordInteraction: false })
-        if (!this.getAvailableAuthoritativeWindow()) {
-          this.persistHeadlessTerminalTitle(worktreeId, tabId, title)
+        const ok = applied(
+          await this.applyLayoutCommand({
+            type: 'renameTab',
+            workspace: worktreeId,
+            tabId,
+            kind: 'custom',
+            title
+          })
+        )
+        // The window draws the title from main's frame; a headless phone still reads its snapshot (L238).
+        if (ok && !this.hasAuthoritativeWindow()) {
           this.applyHeadlessSessionTabPropsToSnapshot(worktreeId, tabId, {
             title,
             customTitle: title.trim() || null
@@ -61,9 +82,28 @@ export abstract class OrcaRuntimeWithGetWorktreeTerminalProvisioningHost extends
       },
       setTabColor: async (handle, color) => {
         const { worktreeId, tabId } = this.getProvisionedTerminalTab(handle)
-        await this.setMobileSessionTabProps(`id:${worktreeId}`, { tabId, color })
+        const ok = applied(
+          await this.applyLayoutCommand({
+            type: 'setTabProps',
+            workspace: worktreeId,
+            tabId,
+            color
+          })
+        )
+        if (ok && !this.hasAuthoritativeWindow()) {
+          this.applyHeadlessSessionTabPropsToSnapshot(worktreeId, tabId, { color })
+        }
       },
-      getPtyId: (handle) => this.getLivePtyForHandle(handle)?.pty.ptyId,
+      getSetupTerminalTitle: () => this.getSetupTerminalTitle(),
+      applyDefaultTabs: async (worktreeId, tabs) => {
+        const reply = await this.applyLayoutCommand({
+          type: 'applyDefaultTabs',
+          workspace: worktreeId,
+          tabs
+        })
+        return applied(reply) && reply.ok ? (reply.result.createdTabs ?? []) : null
+      },
+      getPtyId: (handle) => this.getTerminalPtyIdForHandle(handle) ?? undefined,
       recordSetupCompletionToken: (ptyId, token) =>
         this.setupCompletionTokenByPtyId.set(ptyId, token)
     }
@@ -71,11 +111,11 @@ export abstract class OrcaRuntimeWithGetWorktreeTerminalProvisioningHost extends
 
   protected getProvisionedTerminalTab(handle: string): { worktreeId: string; tabId: string } {
     const pty = this.getLivePtyForHandle(handle)?.pty
-    if (pty?.tabId) {
-      return { worktreeId: pty.worktreeId, tabId: pty.tabId }
+    const recordedTabId = this.paneOfPty(pty).tabId
+    if (pty && recordedTabId) {
+      return { worktreeId: pty.worktreeId, tabId: recordedTabId }
     }
-    // Why: once the window's graph sync adopts the handle it names the window's leaf, not the
-    // runtime's pty, as renameTerminal also resolves it.
+    // After graph adoption the handle names the window leaf, not the original runtime PTY.
     const { leaf } = this.getLiveLeafForHandle(handle)
     return { worktreeId: leaf.worktreeId, tabId: leaf.tabId }
   }
@@ -102,6 +142,15 @@ export abstract class OrcaRuntimeWithGetWorktreeTerminalProvisioningHost extends
 
     const repo = await this.resolveRepoSelector(args.repoSelector)
     const store = this.requireStore()
+    const [
+      { prefetchWorktreeCreateBase },
+      { prepareWorktreeCreateForRepo },
+      { getWorktreeCreatePrefetchGitOptions }
+    ] = await Promise.all([
+      import('../../../workspaces/creation/worktree-create-base-prefetch'),
+      import('../../../workspaces/creation/preparation/worktree-create-preparation'),
+      import('../../../workspaces/execution-host/project-runtime-git-options')
+    ])
     await prefetchWorktreeCreateBase({
       repo,
       baseBranch: args.baseBranch,

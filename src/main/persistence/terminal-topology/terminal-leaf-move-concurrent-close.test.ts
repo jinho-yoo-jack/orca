@@ -1,7 +1,7 @@
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { TerminalSurfaceCloseTarget } from '../../../shared/terminal-surface-close-target'
-import { makeRepo } from '../../persistence-test-harness'
+import type { TerminalSurfaceCloseTarget } from '../../../shared/workspace-layout/terminal-surfaces/terminal-surface-close-target'
+import { makeRepo } from '../persistence-test-harness'
 import {
   closeMoveTestStores,
   MOVED,
@@ -13,7 +13,7 @@ import {
   TARGET,
   tabsHoldingLeaf,
   WT
-} from './terminal-leaf-move-fixture'
+} from './testing/terminal-leaf-move-fixture'
 import { closeLeafOrTab } from './terminal-topology-commit'
 
 vi.mock('electron', () => ({

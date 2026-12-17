@@ -1,56 +1,44 @@
+import type { OrcaRuntimeWithScheduleMobileSessionTabsChanged as SessionTabsPublication } from '../../session-tabs/publication/session-tabs-change-publication'
 import { OrcaRuntimeWithResolveMobileSessionTerminalCommand } from './mobile-terminal-startup'
-import type { WorktreeStartupLaunch } from '../../../../shared/worktree/launch-types'
-import type { TuiAgent } from '../../../../shared/tui-agent'
-import type {
-  AgentProviderSessionMetadata,
-  SleepingAgentLaunchConfig
-} from '../../../../shared/agent-session-resume'
-import type { SpawnIntent } from '../../../../shared/host-spawn-admission'
-import type { AgentLaunchRuntime } from '../../../../shared/agent-launch-runtime'
+import type { TuiAgent } from '../../../../shared/agent-launch/catalog/tui-agent'
+import type { SleepingAgentLaunchConfig } from '../../../../shared/agent-session/lifecycle/agent-session-resume'
 import type {
   RuntimeMobileSessionCreateTerminalResult,
-  RuntimeMobileSessionTabsSnapshot,
-  RuntimeMobileSessionTerminalTab,
-  RuntimeTerminalPresentation
-} from '../../../../shared/runtime-types'
+  RuntimeMobileSessionTabsSnapshot
+} from '../../../../shared/remote-runtime/session-graph/runtime-session-contracts'
+import type { RuntimeMobileSessionTerminalTab } from '../../../../shared/remote-runtime/session-graph/runtime-mobile-session-tab-contracts'
+import type { OwnedMobileTerminalCreateOptions } from './mobile-terminal-create'
 import { randomUUID } from 'node:crypto'
-import { copySleepingAgentLaunchConfig } from '../../runtime-agent-launch-resolution'
-import { deriveRemoteRuntimeTerminalCreateHandle } from '../../remote-runtime-terminal-create-identity'
-import { parsePaneKey } from '../../../../shared/stable-pane-id'
-import { placeCreatedSessionTab } from '../../../../shared/session-tab-placement'
-import { insertTabIdIntoOrder } from '../../../../shared/workspace-layout/tab-order'
+import { holderOfTabList } from '../../session-tabs/person/person-workspace-target'
+import { copySleepingAgentLaunchConfig } from './runtime-agent-launch-resolution'
+import { deriveRemoteRuntimeTerminalCreateHandle } from '../identity/remote-runtime-terminal-create-identity'
+import {
+  insertOwnedTabAfterDesktopAnchor,
+  pruneExpiredEntries,
+  resolveOwnedMobileTerminalPaneIdentity
+} from './mobile-terminal-owned-pane-identity'
+import { mintServePtySessionId } from '../../../../shared/terminal/pty/lifecycle/pty-session-id-format'
+import { placeCreatedSessionTab } from '../../../../shared/workspace-layout/tab-groups/session-tab-placement'
+import type { OrcaRuntimeWithBuildPtyTerminalSummary as PtyTerminalSummaryMethods } from '../query/pty-terminal-summary'
 import {
   buildHeadlessMobileSessionTabGroups,
   buildMaterializedHeadlessParentLayout,
+  findTerminalParentLayout,
   getHeadlessMobileSessionGroupId
-} from '../../mobile-session-layout-projection'
+} from '../surface/mobile-session-layout-projection'
+import { teammateTerminalStart } from '../../session-tabs/person/teammate-workspace-surfaces'
 
 const OWNED_MOBILE_DISPATCH_RECIPE_TTL_MS = 15 * 60_000
 
-export type OwnedMobileTerminalCreateOptions = {
-  command?: string
-  shellOverride?: string
-  cwd?: string
-  env?: Record<string, string>
-  envToDelete?: string[]
-  startupCommandDelivery?: WorktreeStartupLaunch['startupCommandDelivery']
-  identity?: { tabId: string; leafId: string; sessionId?: string }
-  createMutation?: { clientIdentity: string; id: string }
-  launchAgent?: TuiAgent
-  viewMode?: 'terminal' | 'chat'
-  targetGroupId?: string
-  afterDesktopTabId?: string
-  presentation?: RuntimeTerminalPresentation
-  supportsSplitGroupPlacement?: boolean
-  launchConfig?: SleepingAgentLaunchConfig
-  resumeProviderSession?: AgentProviderSessionMetadata
-  spawnIntent?: SpawnIntent
-  launchRuntime?: AgentLaunchRuntime
-  signal?: AbortSignal
-  refuseSleptWorktree?: boolean
-}
-
 export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal extends OrcaRuntimeWithResolveMobileSessionTerminalCommand {
+  protected abstract createMobileSessionTabsDelivery(
+    ...args: Parameters<SessionTabsPublication['createMobileSessionTabsDelivery']>
+  ): ReturnType<SessionTabsPublication['createMobileSessionTabsDelivery']>
+
+  protected abstract getPtyManualTitle(
+    ...args: Parameters<PtyTerminalSummaryMethods['getPtyManualTitle']>
+  ): ReturnType<PtyTerminalSummaryMethods['getPtyManualTitle']>
+
   private readonly ownedMobileDispatchRecipes = new Map<
     string,
     {
@@ -61,64 +49,62 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
     }
   >()
 
-  private pruneOwnedMobileDispatchRecipes(): void {
-    const now = Date.now()
-    for (const [handle, recipe] of this.ownedMobileDispatchRecipes) {
-      if (now - recipe.recordedAt >= OWNED_MOBILE_DISPATCH_RECIPE_TTL_MS) {
-        this.ownedMobileDispatchRecipes.delete(handle)
-      }
-    }
-  }
-
+  /** `worktreeId` is the tab list it joins; a teammate's (`person:`) runs in their agent's Home. */
   protected async createRuntimeOwnedMobileSessionTerminal(
     worktreeId: string,
     activate: boolean,
     afterTabId?: string,
     opts: OwnedMobileTerminalCreateOptions = {}
   ): Promise<RuntimeMobileSessionCreateTerminalResult> {
-    this.pruneOwnedMobileDispatchRecipes()
-    const workspace = await this.resolveTerminalWorkspaceLaunchScope(`id:${worktreeId}`)
+    pruneExpiredEntries(this.ownedMobileDispatchRecipes, OWNED_MOBILE_DISPATCH_RECIPE_TTL_MS)
+    const { home, holder } = holderOfTabList(worktreeId)
+    const workspace = await this.resolveTerminalWorkspaceLaunchScope(`id:${home}`, undefined, {
+      wslUserAct: opts.wslUserAct === true
+    })
     const cwd = this.resolveWorkspaceTerminalStartupCwd(workspace, opts.cwd)
-    // Why: an SSH sessionId means reattach; only synthesize local serve ids so SSH fresh terminals still call pty.spawn.
+    // Why: an SSH sessionId means reattach; only synthesize local serve ids so SSH fresh terminals
+    // still call pty.spawn. A teammate's id names their own workspace on any host (a new session).
     const stableSessionId =
-      opts.identity?.sessionId ?? (workspace.connectionId ? undefined : `serve-${randomUUID()}`)
+      opts.identity?.sessionId ??
+      (holder
+        ? teammateTerminalStart(worktreeId).sessionId
+        : workspace.connectionId
+          ? undefined
+          : mintServePtySessionId(workspace.id, randomUUID()))
     const isNewSession = stableSessionId !== undefined && opts.identity?.sessionId === undefined
-    const mutationHandle = opts.createMutation
-      ? deriveRemoteRuntimeTerminalCreateHandle(
-          opts.createMutation.clientIdentity,
-          worktreeId,
-          opts.createMutation.id
-        )
-      : undefined
+    const mutation = opts.createMutation
+    const mutationHandle =
+      mutation &&
+      deriveRemoteRuntimeTerminalCreateHandle(mutation.clientIdentity, worktreeId, mutation.id)
     const create = (preAllocatedHandle?: string) =>
-      this.createTerminal(`id:${worktreeId}`, {
+      this.createTerminal(`id:${home}`, {
         focus: false,
-        ...(opts.presentation ? { presentation: opts.presentation } : {}),
+        // A teammate's terminal is never revealed: no window shows their workspace.
+        ...(holder ? { presentation: 'background' as const, holder } : {}),
+        ...(opts.presentation && !holder ? { presentation: opts.presentation } : {}),
+        ...(opts.surfaceOwner === false ? { surfaceOwner: false as const } : {}),
         ...(opts.afterDesktopTabId ? { afterTabId: opts.afterDesktopTabId } : {}),
-        ...(mutationHandle
-          ? {
-              onPtySpawnDispatched: (launch) => {
-                if (!launch) {
-                  return
-                }
-                if (
-                  !this.ownedMobileDispatchRecipes.has(mutationHandle) &&
-                  this.ownedMobileDispatchRecipes.size >= 4096
-                ) {
-                  throw new Error('runtime_unavailable')
-                }
-                // Retain original dispatch evidence across an ambiguous response; retry payloads cannot replace it.
-                this.ownedMobileDispatchRecipes.set(mutationHandle, {
-                  connectionId: workspace.connectionId ?? null,
-                  recordedAt: Date.now(),
-                  ...(launch.launchConfig
-                    ? { launchConfig: copySleepingAgentLaunchConfig(launch.launchConfig) }
-                    : {}),
-                  ...(launch.launchAgent ? { launchAgent: launch.launchAgent } : {})
-                })
-              }
+        onPtySpawnDispatched: (launch) => {
+          if (mutationHandle && launch) {
+            if (
+              !this.ownedMobileDispatchRecipes.has(mutationHandle) &&
+              this.ownedMobileDispatchRecipes.size >= 4096
+            ) {
+              throw new Error('runtime_unavailable')
             }
-          : {}),
+            // Retain original dispatch evidence across an ambiguous response; retry payloads cannot replace it.
+            this.ownedMobileDispatchRecipes.set(mutationHandle, {
+              connectionId: workspace.connectionId ?? null,
+              recordedAt: Date.now(),
+              ...(launch.launchConfig
+                ? { launchConfig: copySleepingAgentLaunchConfig(launch.launchConfig) }
+                : {}),
+              ...(launch.launchAgent ? { launchAgent: launch.launchAgent } : {})
+            })
+          }
+          // Why after the recipe: its refusal above is still before dispatch.
+          opts.onPtySpawnDispatched?.()
+        },
         ...(preAllocatedHandle ? { preAllocatedHandle } : {}),
         command: opts.command,
         ...(opts.shellOverride ? { shellOverride: opts.shellOverride } : {}),
@@ -126,12 +112,15 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
         env: opts.env,
         envToDelete: opts.envToDelete,
         ...(opts.launchConfig ? { launchConfig: opts.launchConfig } : {}),
-        ...(opts.resumeProviderSession
-          ? { resumeProviderSession: opts.resumeProviderSession }
-          : {}),
+        ...(opts.launchToken ? { launchToken: opts.launchToken } : {}),
+        ...(opts.resumeProviderSession && { resumeProviderSession: opts.resumeProviderSession }),
         ...(opts.spawnIntent ? { spawnIntent: opts.spawnIntent } : {}),
+        ...(opts.wslUserAct ? { wslUserAct: true } : {}),
+        ...(opts.resumeOrigin ? { resumeOrigin: opts.resumeOrigin } : {}),
         ...(opts.launchAgent ? { launchAgent: opts.launchAgent } : {}),
+        ...(opts.trustWorktreeId ? { trustWorktreeId: opts.trustWorktreeId } : {}),
         ...(opts.launchRuntime ? { launchRuntime: opts.launchRuntime } : {}),
+        ...(opts.startupFollowup && { startupFollowup: opts.startupFollowup }),
         ...(opts.viewMode ? { viewMode: opts.viewMode } : {}),
         ...(opts.targetGroupId ? { targetGroupId: opts.targetGroupId } : {}),
         startupCommandDelivery: opts.startupCommandDelivery,
@@ -145,21 +134,28 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
             ? { sessionId: stableSessionId }
             : {}),
         ...(isNewSession ? { isNewSession: true } : {}),
+        ...(opts.historySeed ? { historySeed: opts.historySeed } : {}),
         persistHostSessionBinding: true,
-        // Why: this method publishes the authoritative snapshot below; skip the intermediate publish to avoid a wrong-group flash.
+        // Publish only the authoritative snapshot below to avoid a temporary wrong-group placement.
         deferMobileSessionPublish: true,
         signal: opts.signal,
-        ...(opts.refuseSleptWorktree ? { refuseSleptWorktree: true } : {})
+        ...(opts.refuseSleptWorktree ? { refuseSleptWorktree: true } : {}),
+        ...(opts.resumesSleepingRecord ? { resumesSleepingRecord: true } : {}),
+        ...(opts.reopensPane ? { reopensPane: true } : {})
       })
-    const terminal = opts.createMutation
-      ? await this.dedupeTerminalCreate(
+    const terminal = await (opts.createMutation
+      ? this.dedupeTerminalCreate(
           opts.createMutation.clientIdentity,
-          `id:${worktreeId}`,
+          `id:${home}`,
           opts.createMutation.id,
           true,
-          (_selector, handle) => create(handle)
+          (_selector, handle) => create(handle),
+          { wslUserAct: opts.wslUserAct === true }
         )
-      : await create()
+      : create())
+    if (terminal.ptyId) {
+      opts.onPtyCreated?.(terminal.ptyId, terminal)
+    }
     const livePty = this.getLivePtyForHandle(terminal.handle)
     if (!livePty) {
       throw new Error('terminal_handle_stale')
@@ -186,7 +182,12 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
       }
       if (recipe) {
         livePty.pty.launchAgent ??= recipe.launchAgent ?? null
-        if (!livePty.pty.launchConfig && recipe.launchConfig) {
+        // A finished launch's recipe must not return to the shell left behind.
+        if (
+          !livePty.pty.launchConfig &&
+          recipe.launchConfig &&
+          livePty.pty.launchEvidence?.kind !== 'gone'
+        ) {
           livePty.pty.launchConfig = copySleepingAgentLaunchConfig(recipe.launchConfig)
         }
       }
@@ -202,8 +203,22 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
         terminalHandle: terminal.handle
       })
     }
-    const parentTabId = livePty.pty.tabId ?? `pty:${livePty.pty.ptyId}`
-    const leafId = parsePaneKey(livePty.pty.paneKey ?? '')?.leafId ?? randomUUID()
+    const { parentTabId, leafId } = resolveOwnedMobileTerminalPaneIdentity({
+      recorded: this.paneOfPty(livePty.pty),
+      terminal,
+      worktreeId,
+      hasMainLayoutStore: Boolean(this.store?.applyLayoutCommand),
+      livePty: livePty.pty,
+      stopHost: {
+        owner: this,
+        ptysById: this.ptysById,
+        ptyController: this.ptyController,
+        getLeavesForPty: (ptyId) => this.getLeavesForPty(ptyId),
+        isPtyStopRequested: (ptyId) => this.isPtyStopRequested(ptyId),
+        markPtyStopRequested: (ptyId) => this.markPtyStopRequested(ptyId),
+        clearPtyStopRequest: (ptyId) => this.clearPtyStopRequest(ptyId)
+      }
+    })
     const existing = this.mobileSessionTabsByWorktree.get(worktreeId)
     const existingSurface =
       existing?.tabs.find(
@@ -215,8 +230,14 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
     const parentLayout = buildMaterializedHeadlessParentLayout(
       leafId,
       livePty.pty.ptyId,
-      existingSurface?.parentLayout
+      // Why: a pane new to its tab joins its siblings' layout; a fresh one drops their panes from every row.
+      existingSurface?.parentLayout ?? findTerminalParentLayout(existing?.tabs, parentTabId)
     )
+    // A terminal restarted for a saved tab keeps the tab's saved name; a row's null stays cleared.
+    const customTitle =
+      existingSurface?.customTitle !== undefined
+        ? existingSurface.customTitle
+        : this.getPtyManualTitle(livePty.pty) || undefined
     const tab: RuntimeMobileSessionTerminalTab = {
       type: 'terminal',
       id: `${parentTabId}::${leafId}`,
@@ -225,9 +246,13 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
       ptyId: livePty.pty.ptyId,
       incarnationId: livePty.pty.incarnationId,
       title: terminal.title ?? livePty.pty.title ?? 'Terminal',
-      ...(cwd ? { startupCwd: cwd } : {}),
-      ...(opts.launchAgent ? { launchAgent: opts.launchAgent } : {}),
-      ...(opts.viewMode ? { viewMode: opts.viewMode } : {}),
+      ...(customTitle !== undefined ? { customTitle } : {}),
+      // Omit only a proven root correction; an unverifiable fallback keeps its saved request.
+      ...((terminal.savedStartupCwd ?? cwd) && (terminal.savedStartupCwd ?? cwd) !== workspace.path
+        ? { startupCwd: terminal.savedStartupCwd ?? cwd }
+        : {}),
+      ...(livePty.pty.launchAgent ? { launchAgent: livePty.pty.launchAgent } : {}),
+      ...(!terminal.agentResumeRefused && opts.viewMode ? { viewMode: opts.viewMode } : {}),
       parentLayout,
       isActive: activate
     }
@@ -250,50 +275,36 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
       existing?.tabGroups,
       opts.targetGroupId ? { tabId: parentTabId, groupId: opts.targetGroupId } : undefined
     )
-    if (opts.afterDesktopTabId) {
-      const group = tabGroups.find((candidate) => candidate.tabOrder.includes(parentTabId))
-      if (group?.tabOrder.includes(opts.afterDesktopTabId)) {
-        const topLevelTabs = tabs.map((candidate) => ({
-          id: candidate.type === 'terminal' ? candidate.parentTabId : candidate.id,
-          isPinned: candidate.isPinned === true
-        }))
-        group.tabOrder = insertTabIdIntoOrder(
-          group.tabOrder,
-          topLevelTabs,
-          parentTabId,
-          tab.isPinned === true,
-          opts.afterDesktopTabId
-        )
-      }
-    }
+    insertOwnedTabAfterDesktopAnchor(
+      tabGroups,
+      tabs,
+      parentTabId,
+      tab.isPinned === true,
+      opts.afterDesktopTabId
+    )
     const next: RuntimeMobileSessionTabsSnapshot = {
       worktree: worktreeId,
-      // Why: a fresh epoch retires the current publisher, so clients drop its later tab updates.
+      // New epochs retire the prior publisher and reject its later updates.
       publicationEpoch: existing?.publicationEpoch ?? `headless:${Date.now().toString(36)}`,
       snapshotVersion: (existing?.snapshotVersion ?? 0) + 1,
-      // Why: activating the new tab also focuses its group, so a "+" targeting a specific split group makes that group active too.
       activeGroupId:
-        activate && opts.targetGroupId
-          ? opts.targetGroupId
-          : (existing?.activeGroupId ?? getHeadlessMobileSessionGroupId(worktreeId)),
+        (activate ? tabGroups.find((group) => group.tabOrder.includes(parentTabId))?.id : null) ??
+        existing?.activeGroupId ??
+        getHeadlessMobileSessionGroupId(worktreeId),
       activeTabId: activate ? tab.id : (existing?.activeTabId ?? null),
       activeTabType: activate ? 'terminal' : (existing?.activeTabType ?? null),
       tabGroups,
-      // Why: keep group split geometry on new-tab creation, else opening a terminal while split loses the arrangement.
+      // Retain split geometry when adding a tab.
       ...(existing?.tabGroupLayout ? { tabGroupLayout: existing.tabGroupLayout } : {}),
       tabs
     }
-    // Why: emit the stored snapshot, not the pre-store one — storing grafts on retirement
-    // proofs, and subscribers dedupe on version so they would never see them otherwise.
+    // Store adds retirement proofs; emit that snapshot because version-deduping subscribers would miss proofs from a pre-store frame.
     const stored = this.storeMobileSessionSnapshot(worktreeId, next)
-    const result = this.toMobileSessionTabsResult(stored)
-    const changeSequence = ++this.mobileSessionTabsChangeSequence
-    for (const subscription of this.mobileSessionTabListeners) {
-      subscription.listener(
-        this.projectMobileSessionTabsForClient(result, subscription.clientNavigationId),
-        changeSequence
-      )
+    if (activate && this.shouldPersistHeadlessMobileSessionActivation(stored, tab)) {
+      this.persistHeadlessTerminalActiveLeaf(worktreeId, tab, stored)
     }
+    const result = this.toMobileSessionTabsResult(stored)
+    this.createMobileSessionTabsDelivery()(result, ++this.mobileSessionTabsChangeSequence)
     const created = result.tabs.find((candidate) => candidate.id === tab.id)
     if (!created || created.type !== 'terminal') {
       throw new Error('terminal_handle_stale')
@@ -301,7 +312,8 @@ export abstract class OrcaRuntimeWithCreateRuntimeOwnedMobileSessionTerminal ext
     return {
       tab: created,
       publicationEpoch: result.publicationEpoch,
-      snapshotVersion: result.snapshotVersion
+      snapshotVersion: result.snapshotVersion,
+      ...(terminal.startupCwdFallback ? { startupCwdFallback: 'workspace-root' as const } : {})
     }
   }
 }

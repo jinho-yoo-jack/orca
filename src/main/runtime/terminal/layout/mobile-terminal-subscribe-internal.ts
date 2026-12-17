@@ -1,62 +1,37 @@
-import { OrcaRuntimeWithHandleMobileSubscribe } from './mobile-terminal-subscribe'
-import { clampTerminalViewport } from '../../terminal-viewport'
+import {
+  OrcaRuntimeWithHandleMobileSubscribe,
+  type MobileSubscribeOptions
+} from './mobile-terminal-subscribe'
+import { clampTerminalViewport } from '../../../../shared/terminal/viewport/terminal-viewport'
 
 export abstract class OrcaRuntimeWithHandleMobileSubscribeInternal extends OrcaRuntimeWithHandleMobileSubscribe {
   protected async handleMobileSubscribeInternal(
     ptyId: string,
     clientId: string,
-    viewport?: { cols: number; rows: number }
+    viewport?: { cols: number; rows: number },
+    options?: MobileSubscribeOptions
   ): Promise<boolean> {
+    // A fresh view must not inherit a departed phone's claim.
+    this.resetMobileDisplayModeForFreshViewer(ptyId)
+    if (options?.intent === 'user') {
+      this.clearDesktopRestoreHoldForExplicitMobileOpen(ptyId)
+    }
     const mode = this.getMobileDisplayMode(ptyId)
 
-    // Cancel pending restore timer for this ptyId — any new subscriber
-    // supersedes any old client's pending restore.
+    // Any new subscriber supersedes the prior client's pending restore.
     const pendingRestore = this.pendingRestoreTimers.get(ptyId)
     if (pendingRestore) {
       clearTimeout(pendingRestore.timer)
       this.pendingRestoreTimers.delete(ptyId)
     }
 
-    // Resubscribe-grace honor: same client returning within soft-leave
-    // window restores prior record (preserving baseline so we don't capture
-    // phone-fitted dims as the new baseline).
+    // Same-client soft-leave returns retain their prior baseline and fit state.
     const softLeaver = this.pendingSoftLeavers.get(ptyId)
+    let softLeaverRecord: NonNullable<typeof softLeaver>['record'] | undefined
     if (softLeaver && softLeaver.clientId === clientId) {
       clearTimeout(softLeaver.timer)
       this.pendingSoftLeavers.delete(ptyId)
-      let inner = this.mobileSubscribers.get(ptyId)
-      if (!inner) {
-        inner = new Map()
-        this.mobileSubscribers.set(ptyId, inner)
-      }
-      inner.set(clientId, {
-        ...softLeaver.record,
-        viewport: viewport ?? null,
-        lastActedAt: Date.now()
-      })
-      if (!viewport) {
-        return false
-      }
-      // Why: an iOS resume resubscribes inside this grace; after a desktop take-back it must stay passive like a fresh subscribe (#28487).
-      if (mode !== 'desktop') {
-        this.setDriver(ptyId, { kind: 'mobile', clientId })
-        const { cols: clampedCols, rows: clampedRows } = clampTerminalViewport(
-          viewport.cols,
-          viewport.rows
-        )
-        this.freshSubscribeGuard.add(ptyId)
-        try {
-          await this.enqueueLayout(ptyId, {
-            kind: 'phone',
-            cols: clampedCols,
-            rows: clampedRows,
-            ownerClientId: clientId
-          })
-        } finally {
-          this.freshSubscribeGuard.delete(ptyId)
-        }
-      }
-      return true
+      softLeaverRecord = softLeaver.record
     }
 
     let inner = this.mobileSubscribers.get(ptyId)
@@ -65,40 +40,34 @@ export abstract class OrcaRuntimeWithHandleMobileSubscribeInternal extends OrcaR
       this.mobileSubscribers.set(ptyId, inner)
     }
 
-    // Capture restore baseline BEFORE applyLayout writes the override.
-    // Multi-mobile: peer joiner against an already-fitted PTY captures null
-    // — the existing baseline-holder's snapshot remains canonical. See
-    // docs/mobile-presence-lock.md.
-    //
-    // Resubscribe-after-indefinite-hold: the held override carries the only
-    // authoritative pre-fit dims across the no-subscriber gap. Inherit it
-    // first; otherwise rendererSize/currentSize would be the held phone dims
-    // and applyLayout would clobber the override's previousCols with phone
-    // dims, making any subsequent Restore a no-op.
+    // Capture before fitting; peer joiners inherit no baseline. An indefinite hold's override outranks current phone dimensions.
     const heldOverride = this.terminalFitOverrides.get(ptyId)
-    const existing = inner.get(clientId)
+    const prior = inner.get(clientId) ?? softLeaverRecord
     const someoneAlreadyFitted = [...inner.values()].some((s) => s.wasResizedToPhone)
     const currentSize = this.getTerminalSize(ptyId)
     const rendererSize = this.lastRendererSizes.get(ptyId)
-    const previousCols =
-      existing?.previousCols ??
-      heldOverride?.previousCols ??
-      (someoneAlreadyFitted ? null : (rendererSize?.cols ?? currentSize?.cols ?? null))
-    const previousRows =
-      existing?.previousRows ??
-      heldOverride?.previousRows ??
-      (someoneAlreadyFitted ? null : (rendererSize?.rows ?? currentSize?.rows ?? null))
+    const freshDesktopCols = someoneAlreadyFitted
+      ? null
+      : (rendererSize?.cols ?? currentSize?.cols ?? null)
+    const freshDesktopRows = someoneAlreadyFitted
+      ? null
+      : (rendererSize?.rows ?? currentSize?.rows ?? null)
+    const preservePriorBaseline = heldOverride != null || prior?.wasResizedToPhone === true
+    const previousCols = preservePriorBaseline
+      ? (prior?.previousCols ?? heldOverride?.previousCols ?? freshDesktopCols)
+      : (freshDesktopCols ?? prior?.previousCols ?? null)
+    const previousRows = preservePriorBaseline
+      ? (prior?.previousRows ?? heldOverride?.previousRows ?? freshDesktopRows)
+      : (freshDesktopRows ?? prior?.previousRows ?? null)
     const now = Date.now()
-    const subscribedAt = existing?.subscribedAt ?? now
+    const subscribedAt = prior?.subscribedAt ?? now
 
     if (!viewport) {
-      // Why: mobile can subscribe before its WebView has measured. Keep the
-      // subscriber + desktop baseline so updateViewport/setDisplayMode can
-      // late-bind the viewport without recapturing phone dims.
+      // Unmeasured mobile views retain the subscriber and desktop baseline until a later viewport update.
       inner.set(clientId, {
         clientId,
         viewport: null,
-        wasResizedToPhone: false,
+        wasResizedToPhone: softLeaverRecord?.wasResizedToPhone ?? false,
         previousCols,
         previousRows,
         subscribedAt,
@@ -113,9 +82,7 @@ export abstract class OrcaRuntimeWithHandleMobileSubscribeInternal extends OrcaR
     )
 
     if (mode === 'desktop') {
-      // Passive watch — null baseline (we'll capture later if user toggles
-      // to auto/phone, since safeFit will have converged by then). Do not
-      // flip driver.
+      // Desktop-mode subscribe is passive (including iOS resume inside soft-leave grace); capture no baseline or floor (#28487).
       inner.set(clientId, {
         clientId,
         viewport,
@@ -138,12 +105,10 @@ export abstract class OrcaRuntimeWithHandleMobileSubscribeInternal extends OrcaR
       lastActedAt: now
     })
 
-    // Subscribe-fresh with auto/phone counts as "take the floor".
+    // Subscribe-fresh in auto mode takes the floor. Headless hosts start in desktop mode, so a lone viewer arrives here only after input or a phone-mode request.
     this.setDriver(ptyId, { kind: 'mobile', clientId })
 
-    // Route the actual resize through the state machine. The fresh-subscribe
-    // gate lets enqueueLayout's "no layouts entry" short-circuit pass on
-    // the very first transition for this PTY.
+    // The first transition has no layout entry yet; admit it through the fresh-subscribe guard.
     this.freshSubscribeGuard.add(ptyId)
     try {
       await this.enqueueLayout(ptyId, {

@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { getDefaultWorkspaceSession } from '../../../shared/constants'
-import type { Tab, TabGroup } from '../../../shared/tab-types'
-import type { TerminalPaneLayoutNode } from '../../../shared/terminal-tab-types'
-import type { WorkspaceSessionState } from '../../../shared/workspace-session-state-types'
-import { TEST_LEAF_1, TEST_LEAF_2, TEST_LEAF_LIVE } from '../../persistence-session-fixtures'
-import {
-  checkWorkspaceLayoutRules,
-  type WorkspaceLayoutPartition,
-  type WorkspaceLayoutRule
-} from '../../../shared/workspace-layout/workspace-layout-rules'
+import { getDefaultWorkspaceSession } from '../../../shared/orca-profiles/constants'
+import type { Tab, TabGroup } from '../../../shared/workspace-layout/tab-groups/tab-types'
+import type { TerminalPaneLayoutNode } from '../../../shared/workspace-layout/terminal-tab-types'
+import type { WorkspaceSessionState } from '../../../shared/workspace-session/workspace-session-state-types'
+import { TEST_LEAF_1, TEST_LEAF_2, TEST_LEAF_LIVE } from '../persistence-session-fixtures'
+import { checkWorkspaceLayoutRules } from '../../../shared/workspace-layout/invariants/workspace-layout-rules'
+
+type WorkspaceLayoutPartition = Parameters<typeof checkWorkspaceLayoutRules>[0][number]
+type WorkspaceLayoutRule = ReturnType<typeof checkWorkspaceLayoutRules>[number]['rule']
 
 const WT = 'repo-1::/tmp/wt'
 

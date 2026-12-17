@@ -1,23 +1,156 @@
+import type { OrcaRuntimeWithResolveExitWaiters as ResolveExitWaitersMethods } from '../terminal/wait/terminal-wait-settlements'
+import type { WorkspaceSessionPartitionId } from '../../../shared/workspace-session/teammate-homes-session-partition'
 import type { OrcaRuntimeWithHasTerminalsForWorktree as HasTerminalsForWorktreeMethods } from './session-graph-reload-lifecycle'
 import type { OrcaRuntimeWithBindPtyIncarnationHandle as BindPtyIncarnationHandleMethods } from '../terminal/identity/terminal-handle-bindings'
-import type { OrcaRuntimeWithResolveExitWaiters as ResolveExitWaitersMethods } from '../terminal/wait/terminal-wait-settlements'
-import type { OrcaRuntimeWithCollectMobileVisibleGraphChangedWorktrees as CollectMobileVisibleGraphChangedWorktreesMethods } from '../session-tabs/session-tabs-inventory'
-import type { OrcaRuntimeWithGetPtyRecordForPaneKey as GetPtyRecordForPaneKeyMethods } from '../orchestration/terminal-pane-mail-routing'
-import type { OrcaRuntimeWithResolveWaiter as ResolveWaiterMethods } from '../orca-runtime-resolve-waiter'
+import type { OrcaRuntimeWithCollectMobileVisibleGraphChangedWorktrees as CollectMobileVisibleGraphChangedWorktreesMethods } from '../session-tabs/inventory/session-tabs-inventory'
+import type { OrcaRuntimeWithGetPtyRecordForPaneKey as GetPtyRecordForPaneKeyMethods } from '../orchestration/mailbox/routing/terminal-pane-mail-routing'
 import type { OrcaRuntimeWithMarkPtyLivenessUnverifiable as MarkPtyLivenessUnverifiableMethods } from '../terminal/layout/terminal-input-floor'
 import type { OrcaRuntimeWithRecordPtyWorktree as RecordPtyWorktreeMethods } from '../terminal/identity/pty-worktree-record'
-import type { RuntimeSessionTabsInventoryPublication as SessionTabsInventoryPublicationMethods } from '../session-tabs/session-tabs-inventory-publication'
+import type { RuntimeSessionTabsInventoryPublication as SessionTabsInventoryPublicationMethods } from '../session-tabs/inventory/session-tabs-inventory-publication'
 import type { OrcaRuntimeWithRefreshFloatingWorkspacePtyLiveness as RefreshFloatingWorkspacePtyLivenessMethods } from '../terminal/lifecycle/floating-session-liveness'
-import type { OrcaRuntimeWithTouchMobileSessionTabsForWorktree as TouchMobileSessionTabsForWorktreeMethods } from '../session-tabs/mobile-session-membership'
-import type { OrcaRuntimeWithScheduleMobileSessionTabsChanged as ScheduleMobileSessionTabsChangedMethods } from '../session-tabs/session-tabs-change-publication'
-import type { OrcaRuntimeWithSyncMobileSessionTabs as SyncMobileSessionTabsMethods } from '../session-tabs/mobile-session-reconciliation'
+import type { OrcaRuntimeWithTouchMobileSessionTabsForWorktree as TouchMobileSessionTabsForWorktreeMethods } from '../session-tabs/restoration/mobile-session-membership'
+import type { OrcaRuntimeWithScheduleMobileSessionTabsChanged as ScheduleMobileSessionTabsChangedMethods } from '../session-tabs/publication/session-tabs-change-publication'
+import type { OrcaRuntimeWithSyncMobileSessionTabs as SyncMobileSessionTabsMethods } from '../session-tabs/restoration/mobile-session-reconciliation'
 import { OrcaRuntimeWithNotifySshStateChanged } from '../workspaces/workspace-host-notifications'
-import { HEADLESS_RUNTIME_WINDOW_ID } from '../../../shared/runtime-types'
-import type { ExecutionHostId } from '../../../shared/execution-host'
-import type { WorkspaceSessionState } from '../../../shared/workspace-session-state-types'
-import type { RuntimePtyWorktreeRecord } from '../runtime-terminal-state-records'
+import { HEADLESS_RUNTIME_WINDOW_ID } from '../../../shared/remote-runtime/session-graph/runtime-session-contracts'
+import type { ReportedWorkspaceView } from '../../../shared/workspace-layout/workspace-layout-reported-view'
+import type { WorkspaceSessionState } from '../../../shared/workspace-session/workspace-session-state-types'
+import type { RuntimePtyWorktreeRecord } from '../terminal/records/runtime-terminal-state-records'
+import type {
+  ScopedSessionTitleAuthority,
+  SessionTitleAuthority
+} from '../session-tabs/publication/session-title-publisher'
+import {
+  changedRelayKeys,
+  forgetDesktopRelayKeys
+} from '../../../shared/workspace-session/desktop-relay-ownership'
 
 export abstract class OrcaRuntimeWithAttachWindow extends OrcaRuntimeWithNotifySshStateChanged {
+  protected abstract captureSessionTitleAuthority(): SessionTitleAuthority
+  protected abstract beginScopedSessionTitleAuthority(
+    windowId: number,
+    rendererGeneration: string | null | undefined
+  ): ScopedSessionTitleAuthority | null
+  protected abstract republishSessionTitleAuthorityChanges(
+    before: SessionTitleAuthority,
+    alreadyChanged?: ReadonlySet<string>
+  ): void
+
+  protected abstract agentSenderGraphReply(
+    ...args: Parameters<ScheduleMobileSessionTabsChangedMethods['agentSenderGraphReply']>
+  ): ReturnType<ScheduleMobileSessionTabsChangedMethods['agentSenderGraphReply']>
+
+  protected abstract mainDecidesLiveness(worktreeId: string): boolean
+
+  // Remounts briefly clear ptyId; retain the live handle paired clients still use (#23759).
+  protected isLeafRemountingLivePty(
+    ptyId: string,
+    incomingPtyIds: ReadonlySet<string | null>
+  ): boolean {
+    return (
+      !incomingPtyIds.has(ptyId) &&
+      this.controllerKnowsPtyIsLive(ptyId) &&
+      this.getPtyLivenessVerdict(ptyId)?.status !== 'exited'
+    )
+  }
+
+  /** Main-owned panes do not prove liveness or override certified exits; terminal records decide (L80). */
+  protected graphLeafConnected(
+    ptyId: string | null,
+    worktreeId: string,
+    mainDecides = this.mainDecidesLiveness(worktreeId)
+  ): boolean {
+    if (ptyId === null || this.getPtyLivenessVerdict(ptyId)?.status === 'exited') {
+      return false
+    }
+    return !mainDecides || this.ptysById.get(ptyId)?.connected === true
+  }
+
+  /** A report changed what main-owned rows show (session-tabs-inventory.ts). */
+  protected abstract mainOwnedViewReported(workspaces: Iterable<string>): void
+
+  /** Layout-owner builds: main, not a window frame, writes this workspace's rows. */
+  protected abstract mainWritesSessionRows(worktreeId: string): boolean
+
+  /** mainWritesSessionRows (and mainDecidesLiveness) read once for a loop over many workspaces. */
+  protected abstract captureMainOwnership(): (worktreeId: string) => boolean
+
+  protected hasHostWindow(): boolean {
+    if (
+      this.authoritativeWindowId !== null &&
+      this.authoritativeWindowId !== HEADLESS_RUNTIME_WINDOW_ID
+    ) {
+      return true
+    }
+    return this.windowPublishers.entries.size > 0
+  }
+
+  /** The window id currently reporting a desktop view for `worktreeId`, if any. */
+  windowIdReportingWorkspace(worktreeId: string): number | null {
+    return this.windowPublishers.views.windowIdFor(worktreeId)
+  }
+
+  /** Live PTY ids currently registered or mounted in `worktreeId`, for pre-O1 holder lookup. */
+  listPtyIdsForWorktree(worktreeId: string): string[] {
+    const ids: string[] = []
+    for (const pty of this.ptysById.values()) {
+      if (pty.worktreeId === worktreeId && pty.connected) {
+        ids.push(pty.ptyId)
+      }
+    }
+    return ids
+  }
+
+  /** A paired desktop's `layout.reportView`: its reports count until its view or connection closes. */
+  reportClientView(
+    connectionId: string,
+    activeGroupByWorkspace: Readonly<Record<string, string | null>>,
+    viewByWorkspace?: Readonly<Record<string, ReportedWorkspaceView>>,
+    refresh = false,
+    viewId?: string,
+    closed = false,
+    liveViewIds?: readonly string[]
+  ): void {
+    if (closed) {
+      const affected = this.windowPublishers.views.dropClientView(connectionId, viewId)
+      if (affected.length > 0) {
+        this.mainOwnedViewReported(affected)
+      }
+      return
+    }
+    const beforeCursor = this.windowPublishers.views.changeCursor
+    if (
+      this.windowPublishers.views.reportFromClient(
+        connectionId,
+        activeGroupByWorkspace,
+        viewByWorkspace,
+        refresh,
+        viewId,
+        liveViewIds
+      )
+    ) {
+      this.registerSubscriptionCleanup(
+        `layout-view:${connectionId}`,
+        () => this.mainOwnedViewReported(this.windowPublishers.views.dropClient(connectionId)),
+        connectionId
+      )
+    }
+    const changed = this.windowPublishers.views.changedWorkspacesSince(beforeCursor)
+    this.mainOwnedViewReported(
+      changed ??
+        new Set([...Object.keys(activeGroupByWorkspace), ...Object.keys(viewByWorkspace ?? {})])
+    )
+  }
+
+  protected editorOpenGroupFor(worktreeId: string): string | undefined {
+    return this.windowPublishers.views.groupFor(worktreeId, this.hasHostWindow(), () => {
+      const hostId = this.tryGetWorkspaceSessionHostIdForWorktree(worktreeId)
+      return hostId
+        ? this.store?.getWorkspaceSession?.(hostId)?.activeGroupIdByWorktree?.[worktreeId]
+        : undefined
+    })
+  }
+
   protected abstract beginGraphReload(
     ...args: Parameters<HasTerminalsForWorktreeMethods['beginGraphReload']>
   ): ReturnType<HasTerminalsForWorktreeMethods['beginGraphReload']>
@@ -30,10 +163,6 @@ export abstract class OrcaRuntimeWithAttachWindow extends OrcaRuntimeWithNotifyS
     ...args: Parameters<BindPtyIncarnationHandleMethods['adoptPreAllocatedHandle']>
   ): ReturnType<BindPtyIncarnationHandleMethods['adoptPreAllocatedHandle']>
 
-  protected abstract checkDeliverySettledAndArmRecheck(
-    ...args: Parameters<ResolveExitWaitersMethods['checkDeliverySettledAndArmRecheck']>
-  ): ReturnType<ResolveExitWaitersMethods['checkDeliverySettledAndArmRecheck']>
-
   protected abstract collectMobileVisibleGraphChangedWorktrees(
     ...args: Parameters<
       CollectMobileVisibleGraphChangedWorktreesMethods['collectMobileVisibleGraphChangedWorktrees']
@@ -42,13 +171,9 @@ export abstract class OrcaRuntimeWithAttachWindow extends OrcaRuntimeWithNotifyS
     CollectMobileVisibleGraphChangedWorktreesMethods['collectMobileVisibleGraphChangedWorktrees']
   >
 
-  protected abstract deliverPendingMessagesForLeaf(
-    ...args: Parameters<GetPtyRecordForPaneKeyMethods['deliverPendingMessagesForLeaf']>
-  ): ReturnType<GetPtyRecordForPaneKeyMethods['deliverPendingMessagesForLeaf']>
-
-  protected abstract getLeafKey(
-    ...args: Parameters<ResolveWaiterMethods['getLeafKey']>
-  ): ReturnType<ResolveWaiterMethods['getLeafKey']>
+  protected abstract deliverPendingMessagesForPty(
+    ...args: Parameters<ResolveExitWaitersMethods['deliverPendingMessagesForPty']>
+  ): ReturnType<ResolveExitWaitersMethods['deliverPendingMessagesForPty']>
 
   abstract getPtyLivenessVerdict(
     ...args: Parameters<MarkPtyLivenessUnverifiableMethods['getPtyLivenessVerdict']>
@@ -92,6 +217,8 @@ export abstract class OrcaRuntimeWithAttachWindow extends OrcaRuntimeWithNotifyS
     ...args: Parameters<RecordPtyWorktreeMethods['recordPtyWorktree']>
   ): ReturnType<RecordPtyWorktreeMethods['recordPtyWorktree']>
 
+  protected abstract followExportedPaneKeys(): void
+
   protected abstract scheduleMobileSessionTabsChanged(
     ...args: Parameters<ScheduleMobileSessionTabsChangedMethods['scheduleMobileSessionTabsChanged']>
   ): ReturnType<ScheduleMobileSessionTabsChangedMethods['scheduleMobileSessionTabsChanged']>
@@ -100,7 +227,18 @@ export abstract class OrcaRuntimeWithAttachWindow extends OrcaRuntimeWithNotifyS
     ...args: Parameters<SyncMobileSessionTabsMethods['syncMobileSessionTabs']>
   ): ReturnType<SyncMobileSessionTabsMethods['syncMobileSessionTabs']>
 
+  protected abstract emitAbsorbedMobileSessionAliases(
+    absorbedAliases: ReadonlyMap<string, readonly string[]>,
+    changedWorktrees: Set<string>
+  ): void
+
   attachWindow(windowId: number): void {
+    if (windowId === HEADLESS_RUNTIME_WINDOW_ID) {
+      if (this.authoritativeWindowId === null) {
+        this.authoritativeWindowId = HEADLESS_RUNTIME_WINDOW_ID
+      }
+      return
+    }
     if (this.authoritativeWindowId === HEADLESS_RUNTIME_WINDOW_ID) {
       if (
         this.pendingHeadlessPromotionWindowId !== null &&
@@ -108,20 +246,20 @@ export abstract class OrcaRuntimeWithAttachWindow extends OrcaRuntimeWithNotifyS
       ) {
         return
       }
-      // Why: promotion is a renderer reload of the same graph owner, not a new
-      // runtime; stale handles must transition before the real window publishes.
+      // Promotion reloads the same owner; transition stale handles before its real window publishes.
       this.persistWindowlessPtyBindingsForDesktopAttach()
       this.pendingHeadlessPromotionWindowId = windowId
       this.authoritativeWindowId = windowId
+      this.windowPublishers.ensure(windowId)
       this.beginGraphReload(windowId)
       return
     }
     if (this.authoritativeWindowId === null) {
-      // Why: a promoted serve can close and later reopen its window while new
-      // background PTYs keep arriving; every windowless gap needs this handoff.
+      // Every windowless gap needs handoff: promoted serve windows can close while new PTYs arrive.
       this.persistWindowlessPtyBindingsForDesktopAttach()
       this.authoritativeWindowId = windowId
     }
+    this.windowPublishers.ensure(windowId)
   }
 
   protected persistWindowlessPtyBindingsForDesktopAttach(): void {
@@ -129,58 +267,69 @@ export abstract class OrcaRuntimeWithAttachWindow extends OrcaRuntimeWithNotifyS
       return
     }
     const partitions = new Map<
-      ExecutionHostId,
-      { session: WorkspaceSessionState; ptys: RuntimePtyWorktreeRecord[] }
+      WorkspaceSessionPartitionId,
+      {
+        session: WorkspaceSessionState
+        ptys: { pty: RuntimePtyWorktreeRecord; tabId: string }[]
+      }
     >()
     for (const pty of this.ptysById.values()) {
-      if (!pty.connected || !pty.tabId) {
+      const tabId = pty.connected ? this.paneOfPty(pty).tabId : null
+      if (!pty.connected || !tabId) {
         continue
       }
       const hostId = this.getWorkspaceSessionHostIdForWorktree(pty.worktreeId)
       const session = this.store.getWorkspaceSession(hostId)
       const tab = session.tabsByWorktree[pty.worktreeId]?.find(
-        (candidate) => candidate.id === pty.tabId
+        (candidate) => candidate.id === tabId
       )
       if (!tab) {
         continue
       }
       const layoutPtyIds = Object.values(
-        session.terminalLayoutsByTabId[pty.tabId]?.ptyIdsByLeafId ?? {}
+        session.terminalLayoutsByTabId[tabId]?.ptyIdsByLeafId ?? {}
       )
       if (tab.ptyId !== pty.ptyId && !layoutPtyIds.includes(pty.ptyId)) {
         continue
       }
       const partition = partitions.get(hostId) ?? { session, ptys: [] }
-      partition.ptys.push(pty)
+      partition.ptys.push({ pty, tabId })
       partitions.set(hostId, partition)
     }
 
     for (const [hostId, { session, ptys }] of partitions) {
-      // Why: windowless SSH PTYs must be handed to the desktop through their SSH partition, never the local session.
+      // Hand windowless SSH PTYs to desktop through their SSH partition, never the local session.
       const activeWorktreeIdsOnShutdown = [
         ...new Set([
           ...(session.activeWorktreeIdsOnShutdown ?? []),
-          ...ptys.map((pty) => pty.worktreeId)
+          ...ptys.map(({ pty }) => pty.worktreeId)
         ])
       ]
       const activeConnectionIdsAtShutdown = [
         ...new Set([
           ...(session.activeConnectionIdsAtShutdown ?? []),
           ...ptys
-            .map((pty) => pty.connectionId)
+            .map(({ pty }) => pty.connectionId)
             .filter((connectionId): connectionId is string => connectionId !== null)
         ])
       ]
       const remoteSessionIdsByTabId = { ...session.remoteSessionIdsByTabId }
-      for (const pty of ptys) {
-        if (pty.connectionId && pty.tabId) {
-          remoteSessionIdsByTabId[pty.tabId] = pty.ptyId
+      for (const { pty, tabId } of ptys) {
+        if (pty.connectionId && tabId) {
+          remoteSessionIdsByTabId[tabId] = pty.ptyId
         }
       }
 
       this.store.setWorkspaceSession(
         {
-          ...session,
+          ...forgetDesktopRelayKeys(
+            session,
+            changedRelayKeys(
+              session.remoteSessionIdsByTabId,
+              remoteSessionIdsByTabId,
+              ptys.flatMap(({ tabId }) => (tabId ? [tabId] : []))
+            )
+          ),
           activeWorktreeIdsOnShutdown,
           ...(activeConnectionIdsAtShutdown.length > 0 ? { activeConnectionIdsAtShutdown } : {}),
           ...(Object.keys(remoteSessionIdsByTabId).length > 0 ? { remoteSessionIdsByTabId } : {})

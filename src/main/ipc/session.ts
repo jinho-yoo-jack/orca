@@ -1,116 +1,272 @@
 import { ipcMain } from 'electron'
-import type { Store } from '../persistence'
+import type { Store } from '../persistence/loading-store/store'
 import type { OrcaRuntimeService } from '../runtime/orca-runtime'
-import { parseTerminalSurfaceCloseTarget } from '../../shared/terminal-surface-close-target'
-import { isFrozenOrcadSourceSessionPartition } from '../ssh/orcad-retained-source'
-import { markAgentLaunchesClosedByUser } from '../agent-launch/agent-launch-pane-attachment'
-import { windowSaveForMain } from '../persistence/window-save-pane-trees'
-import { writeWindowSaveWatchingLayout } from '../persistence/window-save-divergence'
-import { ORCA_LAYOUT_OWNER_IS_MAIN } from '../../shared/layout-owner-switch'
+import { createWindowSessionFencer } from '../runtime/window-ownership/window-view-session-fencer'
+import { runWithDraftWriteWindow } from '../runtime/terminal/surface/window-layout-editor-drafts'
+import {
+  LOCAL_EXECUTION_HOST_ID,
+  normalizeExecutionHostId
+} from '../../shared/execution-host/execution-host'
+import { advanceSavedPartitionForViewWrite } from '../runtime/terminal/surface/saved-partition-layout-cache'
+import { windowViewPatchForMain, windowViewSaveForMain } from '../persistence/window-save-view'
+import { windowWrittenWorkspaces } from '../persistence/window-session-written-workspaces'
+import {
+  parseWindowViewRecord,
+  type WindowViewRecord
+} from '../../shared/workspace-layout/persistence/window-view-record'
+import {
+  windowSaveKeepingRelayOwnership,
+  type WindowSessionSetOptions
+} from '../persistence/window-save-relay-ownership'
+import {
+  isSessionPartitionFenced,
+  recordSessionWriteTrace,
+  registerSessionCloseTerminalSurfaceHandler,
+  registerSessionReadAndFlushHandlers,
+  resolveFullWindowSender
+} from './session-write-trace'
+import type { WorkspaceSessionSetResult } from '../../shared/workspace-session/desktop-relay-write'
+import { isNoopWindowSessionPatch } from '../persistence/window-session-patch-noop'
+import { noteWindowSessionSaveUnchangedIfLoaded } from '../browser/extensions/browser-extension-runtime-hooks'
 import type {
   WorkspaceSessionPatch,
   WorkspaceSessionState
-} from '../../shared/workspace-session-state-types'
+} from '../../shared/workspace-session/workspace-session-state-types'
+import {
+  applyWorkspaceSessionEntriesPatch,
+  storedDifferently,
+  type WorkspaceSessionEntriesPatch,
+  type WorkspaceSessionEntriesPatchResult
+} from '../../shared/workspace-session/workspace-session-entries-patch'
+import { windowSessionWrite, withoutTeammateWindowView } from '../persistence/window-session-write'
 
 export function registerSessionHandlers(store: Store, runtime: OrcaRuntimeService): void {
-  // Why: renderer saves would change a fenced host's frozen source partition.
+  // Why: renderer saves would change a fenced host's frozen source partition, or write back what a
+  // WSL move rewrote under this window before main reloads it.
   const isFenced = (hostId?: string | null): boolean =>
-    isFrozenOrcadSourceSessionPartition(store, hostId)
+    isSessionPartitionFenced(store, runtime, hostId)
 
-  // Why: hostId is an optional second arg so an older renderer that invokes
-  // these channels without it keeps reading/writing the 'local' partition
-  // exactly as before. Channel names stay stable.
-  ipcMain.handle('session:get', (_event, hostId?: string | null) => {
-    return store.getWorkspaceSession(hostId)
-  })
+  const fencer = createWindowSessionFencer(runtime.windowOwnership, store)
+  registerSessionReadAndFlushHandlers(store, runtime, fencer.noteHydrated)
 
-  // Why a census channel: boot used to infer which partitions exist from the repo catalog, which
-  // cannot name an SSH target whose only workspace is a folder — the runtime wrote that partition
-  // and no reader ever enumerated it (#12723).
-  ipcMain.handle('session:list-host-ids', () => {
-    return store.getWorkspaceSessionHostIds()
-  })
-
-  // Switch point: main keeps its own pane trees over the window's, and reports any layout the
-  // save still changes.
-  const saveFromWindow = (
+  const reconnectFactsFor =
+    typeof runtime.shutdownReconnectFactsFor === 'function'
+      ? runtime.shutdownReconnectFactsFor.bind(runtime)
+      : undefined
+  const sessionForMain = (
+    args: WorkspaceSessionState,
     hostId: string | null | undefined,
-    write: () => void,
-    source: string,
-    save: WorkspaceSessionState | WorkspaceSessionPatch
+    view: WindowViewRecord | undefined
   ) =>
-    ORCA_LAYOUT_OWNER_IS_MAIN
-      ? writeWindowSaveWatchingLayout(
-          () => store.getWorkspaceSession(hostId),
-          hostId,
-          write,
-          source,
-          save.terminalLayoutsByTabId
-        )
-      : write()
-  const forMain = <T extends WorkspaceSessionState | WorkspaceSessionPatch>(
-    save: T,
-    hostId: string | null | undefined
-  ): T =>
-    ORCA_LAYOUT_OWNER_IS_MAIN
-      ? windowSaveForMain(store.getWorkspaceSession(hostId), save, hostId)
-      : save
-
-  ipcMain.handle('session:set', (_event, args: WorkspaceSessionState, hostId?: string | null) => {
-    if (!isFenced(hostId)) {
-      saveFromWindow(
-        hostId,
-        () => store.setWorkspaceSession(forMain(args, hostId), hostId),
-        'session:set',
-        args
-      )
+    windowViewSaveForMain(
+      store.getWorkspaceSession(hostId),
+      args,
+      hostId,
+      view,
+      reconnectFactsFor,
+      store
+    )
+  const patchForMain = (
+    args: WorkspaceSessionPatch,
+    hostId: string | null | undefined,
+    entries: WorkspaceSessionEntriesPatch | undefined,
+    view: WindowViewRecord | undefined
+  ) => {
+    const stored = store.getWorkspaceSession(hostId)
+    const { patch, touched, unkept, partitionAdvance } = windowViewPatchForMain(
+      stored,
+      args,
+      hostId,
+      view,
+      reconnectFactsFor,
+      store,
+      entries
+    )
+    return {
+      save: patch,
+      written: touched ? windowWrittenWorkspaces(stored, patch, touched, entries) : undefined,
+      unkept,
+      partitionAdvance
     }
-  })
+  }
 
-  ipcMain.handle('session:patch', (_event, args: WorkspaceSessionPatch, hostId?: string | null) => {
-    if (!isFenced(hostId)) {
-      saveFromWindow(
-        hostId,
-        () => store.patchWorkspaceSession(forMain(args, hostId), hostId),
-        'session:patch',
-        args
-      )
-    }
-  })
-
-  // Why: a renderer save cannot shrink membership main owns, so each close commits it explicitly.
   ipcMain.handle(
-    'session:close-terminal-surface',
-    (_event, args: { worktreeId?: unknown; target?: unknown; reason?: unknown } | undefined) => {
-      const target = parseTerminalSurfaceCloseTarget(args?.target)
-      if (typeof args?.worktreeId !== 'string' || !target) {
-        throw new Error('invalid_terminal_surface')
+    'session:set',
+    (
+      event,
+      args: WorkspaceSessionState,
+      hostId?: string | null,
+      options?: WindowSessionSetOptions
+    ): WorkspaceSessionSetResult => {
+      const sender = resolveFullWindowSender(event)
+      const senderWindowKey = sender?.windowKey ?? null
+      const stored = !senderWindowKey || isFenced(hostId) ? null : store.getWorkspaceSession(hostId)
+      const own = stored && windowSessionWrite(hostId, args, stored)
+      if (!senderWindowKey || !stored || !own) {
+        recordSessionWriteTrace({ op: 'set', hostId, outcome: 'skipped', sender })
+        return { status: 'skipped' }
       }
-      // Why only these two: main alone closes a tab for its process exit.
-      const reason = args.reason === 'cleanup' ? 'cleanup' : 'user'
-      if (reason === 'user') {
-        // A launch still starting or delivering in what the user closed stops, and says so.
-        markAgentLaunchesClosedByUser(args.worktreeId, target)
+      let rejectedForeign = false
+      const fencedArgs = fencer.fenceState(stored, own, hostId, senderWindowKey, () => {
+        rejectedForeign = true
+      })
+      const save = windowSaveKeepingRelayOwnership(stored, fencedArgs, 'set', options)
+      const fencedView = fencer.fenceView(
+        stored,
+        withoutTeammateWindowView(parseWindowViewRecord(options?.view)),
+        hostId,
+        senderWindowKey
+      )
+      const next = sessionForMain(save, hostId, fencedView)
+      runWithDraftWriteWindow(senderWindowKey, () => {
+        store.setWorkspaceSession(next, hostId)
+      })
+      recordSessionWriteTrace({
+        op: 'set',
+        hostId,
+        outcome: 'applied',
+        sender,
+        rejectedForeign
+      })
+      return { status: 'applied' }
+    }
+  )
+
+  const patchWindowSession = (
+    senderWindowKey: string,
+    toPatch: (stored: WorkspaceSessionState) => WorkspaceSessionPatch,
+    hostId: string | null | undefined,
+    entries?: WorkspaceSessionEntriesPatch,
+    view?: WindowViewRecord
+  ): Omit<WorkspaceSessionEntriesPatchResult, 'normalizedFields'> & {
+    unkept?: Record<string, string[]>
+  } => {
+    const stored = isFenced(hostId) ? null : store.getWorkspaceSession(hostId)
+    const own = stored && windowSessionWrite(hostId, toPatch(stored), stored)
+    if (!stored || !own) {
+      return { status: 'skipped' }
+    }
+    const fencedView = fencer.fenceView(
+      stored,
+      withoutTeammateWindowView(view),
+      hostId,
+      senderWindowKey
+    )
+    const args = windowSaveKeepingRelayOwnership(stored, own, 'patch')
+    const { save, written, unkept, partitionAdvance } = patchForMain(
+      args,
+      hostId,
+      entries,
+      fencedView
+    )
+    if (Object.keys(save).length === 0 || isNoopWindowSessionPatch(stored, save)) {
+      noteWindowSessionSaveUnchangedIfLoaded(hostId)
+      return { status: 'unchanged', ...(unkept ? { unkept } : {}) }
+    }
+    runWithDraftWriteWindow(senderWindowKey, () => {
+      store.patchWorkspaceSession(save, hostId, written)
+    })
+    if (partitionAdvance) {
+      advanceSavedPartitionForViewWrite({
+        hostId: normalizeExecutionHostId(hostId) ?? LOCAL_EXECUTION_HOST_ID,
+        previousSession: stored,
+        nextSession: store.getWorkspaceSession(hostId),
+        owner: store,
+        desktopViewMaps: partitionAdvance.desktopViewMaps,
+        facts: partitionAdvance.facts,
+        changedWorkspaces: partitionAdvance.changedWorkspaces
+      })
+    }
+    return { status: 'applied', ...(unkept ? { unkept } : {}) }
+  }
+
+  // `view`: the window's view record of the workspaces main owns (main-owned layouts).
+  ipcMain.handle(
+    'session:patch',
+    (event, args: WorkspaceSessionPatch, hostId?: string | null, view?: unknown) => {
+      const sender = resolveFullWindowSender(event)
+      if (!sender || isFenced(hostId)) {
+        recordSessionWriteTrace({ op: 'patch', hostId, outcome: 'skipped', sender })
+        return
       }
-      return runtime.closeTerminalSurfaceFromRenderer({
-        worktreeId: args.worktreeId,
-        target,
-        reason
+      const stored = store.getWorkspaceSession(hostId)
+      let rejectedForeign = false
+      const fencedPatch = fencer.fencePatch(stored, args, hostId, sender.windowKey, () => {
+        rejectedForeign = true
+      })
+      const result = patchWindowSession(
+        sender.windowKey,
+        () => fencedPatch,
+        hostId,
+        undefined,
+        parseWindowViewRecord(view)
+      )
+      recordSessionWriteTrace({
+        op: 'patch',
+        hostId,
+        outcome: result.status,
+        sender,
+        rejectedForeign
       })
     }
   )
 
-  ipcMain.handle('session:flush', () => {
-    // Why: durable lifecycle RPCs must propagate disk failures instead of
-    // returning success through Store.flush(), which intentionally only logs.
-    return store.flushPendingOrThrowAsync()
-  })
-
-  ipcMain.on(
-    'session:read-terminal-scrollback-sync',
-    (event, args: { ref?: unknown } | undefined) => {
-      event.returnValue =
-        typeof args?.ref === 'string' ? store.readTerminalScrollbackSnapshot(args.ref) : null
+  // Changed keys only: rebuilt into whole fields from the stored partition, then saved as a patch.
+  ipcMain.handle(
+    'session:patch-entries',
+    (
+      event,
+      args: WorkspaceSessionEntriesPatch,
+      hostId?: string | null,
+      view?: unknown
+    ): WorkspaceSessionEntriesPatchResult => {
+      const sender = resolveFullWindowSender(event)
+      if (!sender || isFenced(hostId)) {
+        recordSessionWriteTrace({ op: 'patch-entries', hostId, outcome: 'skipped', sender })
+        return { status: 'skipped' }
+      }
+      const storedBefore = store.getWorkspaceSession(hostId)
+      let rejectedForeign = false
+      const fencedArgs = fencer.fenceEntriesPatch(
+        storedBefore,
+        args,
+        hostId,
+        sender.windowKey,
+        () => {
+          rejectedForeign = true
+        }
+      )
+      const { unkept, ...result } = patchWindowSession(
+        sender.windowKey,
+        (stored) => applyWorkspaceSessionEntriesPatch(stored, fencedArgs),
+        hostId,
+        fencedArgs,
+        parseWindowViewRecord(view)
+      )
+      recordSessionWriteTrace({
+        op: 'patch-entries',
+        hostId,
+        outcome: result.status,
+        sender,
+        rejectedForeign
+      })
+      if (result.status === 'skipped') {
+        return result
+      }
+      // Normalization, fences and main's sleep records can store something else, saved or not.
+      const differ = storedDifferently(store.getWorkspaceSession(hostId), fencedArgs)
+      // View facts main did not keep go again too: their layout fields never reach the comparison above.
+      const normalizedEntries: Record<string, string[]> = { ...differ.entries }
+      for (const [field, keys] of Object.entries(unkept ?? {})) {
+        normalizedEntries[field] = [...new Set([...(normalizedEntries[field] ?? []), ...keys])]
+      }
+      return {
+        ...result,
+        ...(differ.fields.length > 0 ? { normalizedFields: differ.fields } : {}),
+        ...(Object.keys(normalizedEntries).length > 0 ? { normalizedEntries } : {})
+      }
     }
   )
+
+  registerSessionCloseTerminalSurfaceHandler(runtime)
 }

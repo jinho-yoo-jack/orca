@@ -1,7 +1,8 @@
 import {
   decodeTerminalStreamText,
   type TerminalStreamFrame
-} from '../../../../../shared/terminal-stream-protocol'
+} from '../../../../../shared/terminal/stream/terminal-stream-protocol'
+import type { OrcaRuntimeService } from '../../../orca-runtime'
 import { isTerminalInputLockedForClient, sendTerminalStreamInput } from './terminal-input-delivery'
 import type {
   TerminalInputSequenceLedger,
@@ -9,6 +10,10 @@ import type {
 } from './terminal-input-sequence-ledger'
 import type { TerminalMultiplexConnection } from './terminal-multiplex-connection'
 import type { TerminalMultiplexStream } from './terminal-stream-types'
+
+function isInputLocked(runtime: OrcaRuntimeService, stream: TerminalMultiplexStream): boolean {
+  return isTerminalInputLockedForClient(runtime, stream.ptyId, stream.client)
+}
 
 export function handleMultiplexInputFrame(
   state: TerminalMultiplexConnection,
@@ -22,14 +27,14 @@ export function handleMultiplexInputFrame(
   const inputClaimTail = stream.isMobile ? Promise.resolve(true) : stream.desktopClaimTail
   const inputSessionId = frame.seq > 0 ? stream.inputSessionId : null
   const sequenced = inputSessionId !== null
-  // Why 'applied' for locked or unclaimed input: it is dropped by policy, and a replay must not run it later.
-  // Empty sequenced input is how a client fills the slot of input it gave up, so later input can follow.
+  const arrivedAt = performance.now()
+  // Mark policy-dropped locked/unclaimed input applied so replay cannot run it later; empty sequences fill abandoned slots.
   const deliver = async (): Promise<TerminalInputWriteOutcome> => {
-    if (!text || isTerminalInputLockedForClient(runtime, stream.ptyId, stream.client)) {
+    if (!text || isInputLocked(runtime, stream)) {
       return 'applied'
     }
     const claimed = await inputClaimTail
-    if (!claimed || isTerminalInputLockedForClient(runtime, stream.ptyId, stream.client)) {
+    if (!claimed || isInputLocked(runtime, stream)) {
       return 'applied'
     }
     const outcome = await sendTerminalStreamInput(runtime, {
@@ -37,24 +42,27 @@ export function handleMultiplexInputFrame(
       text,
       client: stream.client,
       isMobile: stream.isMobile,
-      // Why: an ack drops the client's replay copy, so it must wait for the provider's handoff.
+      arrivedAt,
+      // Ack only after provider handoff because clients delete their replay copy.
       requireWriteSettlement: sequenced
     })
-    if (!sequenced) {
+    if (!sequenced && outcome !== 'paused') {
       state.notifyStreamWriteUnavailable(stream, outcome)
     }
-    return outcome === 'delivered'
+    return outcome === 'delivered' || outcome === 'paused'
       ? 'applied'
       : outcome === 'rejected'
         ? 'refused'
         : 'delivery-unknown'
   }
   if (inputSessionId === null) {
-    void deliver()
+    if (!text || isInputLocked(runtime, stream)) {
+      return
+    }
+    stream.unsequencedInputTail = stream.unsequencedInputTail.then(deliver).catch(() => undefined)
     return
   }
-  // Why every frame is answered, duplicates too: the client resends until acked, and an earlier
-  // ack may have died with its connection. A refusal asks this live stream to resend, never remounts.
+  // Ack duplicates too because prior ack may be lost; refusals request in-stream resend, never remount.
   void inputSequenceLedger
     .admit(stream.ptyId, inputSessionId, frame.seq, deliver)
     .then((admission) => state.sendInputAck(stream, admission.appliedSeq, admission.kind))

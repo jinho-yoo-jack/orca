@@ -1,7 +1,7 @@
+import type { SyntaxColorScheme } from './syntax-color-scheme'
 import type { SyntaxHighlighter, SyntaxHighlightState, SyntaxToken } from './syntax-highlighter'
 
 export type SyntaxLine = {
-  /** Offset of the line in the document; unique, so it keys the line. */
   start: number
   tokens: readonly SyntaxToken[]
   /** The separator the source has after this line, CRLF included. */
@@ -20,21 +20,15 @@ export type SyntaxProgress = {
 const BATCH_LENGTH = 250
 const BATCH_LINES = 10
 
-/**
- * The text of a run of lines without its final separator, copied out of the
- * document: a substring keeps its parent alive, so tokens cut straight from a
- * streaming block would pin every copy of it that streamed past.
- */
+// Copy line runs without final separators; substring tokens from streaming blocks would retain every prior parent document.
 function detachedLines(text: string): string {
   return ` ${text.replace(/\r?\n$/, '')}`.slice(1)
 }
 
-/**
- * Tokenizes a document a few lines at a time, resuming after the last completed
- * line, and stops once `budgetMs` is spent. Completed lines keep their identity.
- */
+/** Tokenize line batches until budgetMs, resuming after the last completed line and preserving its identity. */
 export function createIncrementalSyntaxTokenizer(
-  highlight: SyntaxHighlighter
+  highlight: SyntaxHighlighter,
+  theme: SyntaxColorScheme
 ): (code: string, budgetMs: number) => SyntaxProgress {
   let completed = ''
   let state: SyntaxHighlightState | undefined
@@ -51,11 +45,17 @@ export function createIncrementalSyntaxTokenizer(
     const deadline = performance.now() + budgetMs
     // Why: markdown ends a fence still being written with a newline, so the last line can grow.
     const lastBreak = code.lastIndexOf('\n', code.length - 2) + 1
-    while (completed.length < lastBreak) {
+    let completedLength = completed.length
+    let nextLines: SyntaxLine[] | null = null
+    while (completedLength < lastBreak) {
       if (performance.now() >= deadline) {
-        return { lines, highlightedLength: completed.length, degraded }
+        if (nextLines !== null) {
+          lines = nextLines
+          completed = code.slice(0, completedLength)
+        }
+        return { lines, highlightedLength: completedLength, degraded }
       }
-      const from = completed.length
+      const from = completedLength
       let end = from
       for (let count = 0; count < BATCH_LINES && end < lastBreak; count += 1) {
         const next = code.indexOf('\n', end) + 1
@@ -64,19 +64,22 @@ export function createIncrementalSyntaxTokenizer(
         }
         end = next
       }
-      const tokenized = highlight(detachedLines(code.slice(from, end)), state)
+      const tokenized = highlight(detachedLines(code.slice(from, end)), theme, state)
       state = tokenized.state
       degraded ||= tokenized.outcome !== 'ok'
       let start = from
-      const batch = tokenized.lines.map((tokens) => {
+      nextLines ??= lines.slice()
+      for (const tokens of tokenized.lines) {
         const lineEnd = tokens.reduce((offset, token) => offset + token.content.length, start)
         const ending = code.startsWith('\r\n', lineEnd) ? '\r\n' : '\n'
-        const line = { start, tokens, ending }
+        nextLines.push({ start, tokens, ending })
         start = lineEnd + ending.length
-        return line
-      })
-      lines = [...lines, ...batch]
-      completed = code.slice(0, end)
+      }
+      completedLength = end
+    }
+    if (nextLines !== null) {
+      lines = nextLines
+      completed = code.slice(0, completedLength)
     }
     const last = code.slice(completed.length)
     if (!last) {
@@ -86,7 +89,7 @@ export function createIncrementalSyntaxTokenizer(
       return { lines, highlightedLength: completed.length, degraded }
     }
     const text = detachedLines(last)
-    const partial = highlight(text, state)
+    const partial = highlight(text, theme, state)
     return {
       lines: [
         ...lines,

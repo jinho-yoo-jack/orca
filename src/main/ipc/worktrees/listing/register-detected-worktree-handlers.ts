@@ -4,17 +4,16 @@ import type {
   HostQualifiedDetectedWorktreeResult,
   DirectSshDetectedWorktreeRequest,
   ProviderRequestId
-} from '../../../../shared/detected-worktree-provider-contract'
+} from '../../../../shared/worktree/catalog/detected-worktree-provider-contract'
 import {
   parseExecutionHostId,
-  getRepoExecutionHostId,
-  getSshTargetIdForExecutionHost
-} from '../../../../shared/execution-host'
+  getRepoDialableSshTargetId
+} from '../../../../shared/execution-host/execution-host'
 import {
   registerSshProviderRequestAbort,
   getSshProviderAuthority,
   isCurrentSshProviderAuthority
-} from '../../../ssh/ssh-provider-authority'
+} from '../../../ssh/connection/authority/ssh-provider-authority'
 import type { DetectedWorktreeRequestArgs } from '../ipc-context-schemas'
 import {
   hasValidDirectSshAuthority,
@@ -23,11 +22,18 @@ import {
 import { listHostQualifiedDetectedWorktrees } from './host-qualified-worktree-listing'
 import { findExactRepoOwner, isCapturedRepoCurrent } from './worktree-host-ownership'
 import type { WorktreeIpcContext } from '../worktree-ipc-context'
+import { dropWorkspacesTheListingInvalidates } from '../../../persistence/restoring-sessions/invalid-workspace-layout-purge'
+import { notifyWatchedWorktreeCatalogChanged } from './watched-worktree-catalog-notification'
+import { setWslStoppedWorktreeRescanNotifier } from './wsl-stopped-worktree-listing'
+import { scanWorktreesStartingWslDistro } from './wsl-distro-starting-scan'
 
 export const DETECTED_WORKTREE_PROVIDER_TIMEOUT_MS = 30_000
 
 export function registerDetectedWorktreeHandlers(context: WorktreeIpcContext): void {
   const { store, detectedWorktreeCancellations } = context
+  setWslStoppedWorktreeRescanNotifier((repoId) =>
+    notifyWatchedWorktreeCatalogChanged(context.mainWindow, repoId)
+  )
 
   ipcMain.handle(
     'worktrees:listDetected',
@@ -104,7 +110,7 @@ export function registerDetectedWorktreeHandlers(context: WorktreeIpcContext): v
           worktrees: []
         }
       }
-      const connectionId = getSshTargetIdForExecutionHost(getRepoExecutionHostId(repo))
+      const connectionId = getRepoDialableSshTargetId(repo)
       const authority = connectionId ? { ...getSshProviderAuthority(connectionId) } : undefined
       const result = await listDetectedWorktreesForCapturedRepo(
         store,
@@ -113,6 +119,9 @@ export function registerDetectedWorktreeHandlers(context: WorktreeIpcContext): v
           isCapturedRepoCurrent(store, repo) &&
           (!connectionId || (authority !== undefined && isCurrentSshProviderAuthority(authority)))
       )
+
+      dropWorkspacesTheListingInvalidates(store, result)
+
       return result && !('providerAbortStatus' in result)
         ? result
         : {
@@ -121,6 +130,15 @@ export function registerDetectedWorktreeHandlers(context: WorktreeIpcContext): v
             source: 'metadata-fallback',
             worktrees: []
           }
+    }
+  )
+
+  ipcMain.handle(
+    'worktrees:scanStartingWslDistro',
+    async (_event, args: { repoId: string }): Promise<void> => {
+      if (typeof args?.repoId === 'string') {
+        await scanWorktreesStartingWslDistro(store, args.repoId)
+      }
     }
   )
 
