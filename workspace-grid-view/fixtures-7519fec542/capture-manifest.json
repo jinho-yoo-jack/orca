@@ -1,0 +1,62 @@
+{
+  "sourceRepository": "https://github.com/jinho-yoo-jack/orca",
+  "sourceRevision": "7519fec542a6e1cbe1b6d48b57c7f8c13019376a",
+  "targetPullRequest": "https://github.com/stablyai/orca/pull/30345",
+  "freshIsolatedProfile": true,
+  "fixtureProjects": [
+    "grid-demo-api",
+    "grid-demo-web"
+  ],
+  "imagePostProcessing": "none",
+  "consoleErrors": [],
+  "captures": [
+    {
+      "filename": "before-single-workspace.png",
+      "sourceRevision": "7519fec542a6e1cbe1b6d48b57c7f8c13019376a",
+      "viewport": [
+        1440,
+        900
+      ],
+      "expectedCells": 0,
+      "hiddenRenderer": true,
+      "privateIdentityTextAbsent": true,
+      "genericPrompt": "user@example $ ",
+      "headerNames": [],
+      "sha256": "9dafada1d32c7a0378a5a212fcb5c7ec5208058a6c087ea31edd79624f2d43fe"
+    },
+    {
+      "filename": "after-grid-view.png",
+      "sourceRevision": "7519fec542a6e1cbe1b6d48b57c7f8c13019376a",
+      "viewport": [
+        1440,
+        900
+      ],
+      "expectedCells": 2,
+      "hiddenRenderer": true,
+      "privateIdentityTextAbsent": true,
+      "genericPrompt": "user@example $ ",
+      "headerNames": [
+        "maingrid-demo-api",
+        "feature/searchgrid-demo-api"
+      ],
+      "sha256": "6301d4e8443e8eda87e87bfaf0bc30ccfe44ce6df33e385dbb121e1cc80f24ae"
+    },
+    {
+      "filename": "after-cross-project-grid-view.png",
+      "sourceRevision": "7519fec542a6e1cbe1b6d48b57c7f8c13019376a",
+      "viewport": [
+        1440,
+        900
+      ],
+      "expectedCells": 2,
+      "hiddenRenderer": true,
+      "privateIdentityTextAbsent": true,
+      "genericPrompt": "user@example $ ",
+      "headerNames": [
+        "maingrid-demo-api",
+        "maingrid-demo-web"
+      ],
+      "sha256": "c53aea19218732d04a4917aa7e5b8b486da03cce3813701c37b65bd62ce8adb3"
+    }
+  ]
+}
